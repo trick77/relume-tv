@@ -11,6 +11,9 @@ services:
     container_name: relume-tv
     network_mode: host
     restart: unless-stopped
+    environment:
+      # The host's zone, from .env (TZ there), else Europe/Berlin.
+      TZ: ${TZ:-Europe/Berlin}
     volumes:
       # Named volume holds the persistent state (identity, TV tokens, Pro pairing).
       - relume-tv-data:/data
