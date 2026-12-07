@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/trick77/ship/kit/waittest"
 )
 
 func discardLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -86,15 +88,15 @@ func TestServer_PeriodicSnapshotPublished(t *testing.T) {
 	defer cancelCtx()
 	go srv.runSnapshotLoop(ctx)
 
-	deadline := time.After(2 * time.Second)
+	guard := waittest.Context(t)
 	for {
 		select {
 		case f := <-ch:
 			if f.Kind == "snapshot" && f.Snapshot != nil && f.Snapshot.Version == "1.4.2" {
 				return // a snapshot was published over time, not just on connect
 			}
-		case <-deadline:
-			t.Fatal("no periodic snapshot frame received — dashboard would not update live")
+		case <-guard.Done():
+			t.Fatal("periodic snapshot frame: not reached — dashboard would not update live")
 		}
 	}
 }
@@ -104,9 +106,7 @@ func TestServer_SSEStreamsInitialSnapshot(t *testing.T) {
 	srv := httptest.NewServer(NewServer(":0", hub, fakeSource{}, discardLog()).Handler())
 	defer srv.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/events", nil)
+	req, _ := http.NewRequestWithContext(waittest.Context(t), http.MethodGet, srv.URL+"/api/events", nil)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -148,11 +148,7 @@ func TestServer_SSEEndsOnClosedHub(t *testing.T) {
 		srv.handleEvents(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/events", nil))
 		close(done)
 	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("stream on a closed hub did not end")
-	}
+	waittest.Done(t, "stream on a closed hub ends", done)
 }
 
 // failingWriter fails every write once fail is set: a client that went away.
@@ -178,22 +174,14 @@ func TestServer_SSEEndsOnFailedWrite(t *testing.T) {
 		srv.handleEvents(w, httptest.NewRequest(http.MethodGet, "/api/events", nil))
 		close(done)
 	}()
-	for deadline := time.Now().Add(2 * time.Second); !hub.hasSubscribers(); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("stream never subscribed")
-		}
-	}
+	waittest.For(t, "stream subscribed", hub.hasSubscribers)
 
 	// When: the client is gone and a frame is pushed
 	w.fail.Store(true)
 	hub.PublishEvent(Event{Msg: "x"})
 
 	// Then: the handler returns and unsubscribes, so the snapshot loop goes idle
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("stream did not end on a failed write")
-	}
+	waittest.Done(t, "stream ends on a failed write", done)
 	if hub.hasSubscribers() {
 		t.Fatal("subscriber left behind after the stream ended")
 	}
@@ -208,9 +196,7 @@ func TestServer_SSEReplaysSnapshotThenTail(t *testing.T) {
 	defer srv.Close()
 
 	// When
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/events", nil)
+	req, _ := http.NewRequestWithContext(waittest.Context(t), http.MethodGet, srv.URL+"/api/events", nil)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -318,32 +304,23 @@ func TestServer_RunStopsWithOpenEventStream(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- srv.Run(ctx) }()
 	var resp *http.Response
-	for range 50 {
+	waittest.For(t, "UI server accepts connections", func() bool {
 		resp, err = http.Get("http://" + addr + "/api/events")
-		if err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
+		return err == nil
+	})
 	defer func() { _ = resp.Body.Close() }()
 
 	// When
 	start := time.Now()
 	cancel()
 
-	// Then: the open stream ends with the server instead of holding the drain
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Run: %v", err)
-		}
-		if d := time.Since(start); d > 2*time.Second {
-			t.Errorf("Run took %s to stop", d)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return")
+	// Then: the open stream ends with the server instead of holding the drain. The
+	// bound sits just below the 3 s drain (httpx.Serve in Run): waiting it out is
+	// the defect this test exists to catch.
+	if err := waittest.Recv(t, "Run returned", done); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if d := time.Since(start); d >= 2500*time.Millisecond {
+		t.Errorf("Run took %s: it waited out the 3 s drain instead of closing the open stream", d)
 	}
 }

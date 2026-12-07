@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/trick77/ship/kit/waittest"
+
 	"github.com/trick77/relume-tv/internal/config"
 )
 
@@ -775,7 +777,7 @@ func TestStreamActivation_entertainmentMode_fallsBackToRESTOnDTLSTimeout(t *test
 	}
 
 	// And: the TV never opens the DTLS stream → the watchdog fires
-	time.Sleep(120 * time.Millisecond)
+	waittest.For(t, "watchdog fallback", s.stream.inFallback)
 
 	// Then: relume-tv has fallen back to REST — a further activation gets the generic ack
 	actResp2 := mustPut(t, ts.URL+"/api/"+username+"/groups/1", `{"stream":{"active":true}}`)
@@ -846,7 +848,7 @@ func TestStreamActivation_entertainmentMode_dtlsUpCancelsWatchdog(t *testing.T) 
 	// Given: entertainment mode with a watchdog and a paired TV
 	s, ts := newTestServer(t)
 	s.EntertainmentMode = true
-	s.stream.fallbackTimeout = 80 * time.Millisecond
+	s.stream.fallbackTimeout = time.Minute // the real timer never fires; the test fires it by hand
 	resp := mustPostUA(t, ts.URL+"/api", `{"devicetype":"Philips_TV#Ambilight","generateclientkey":true}`, tvUserAgent)
 	defer resp.Body.Close()
 	var paired []map[string]map[string]string
@@ -857,12 +859,20 @@ func TestStreamActivation_entertainmentMode_dtlsUpCancelsWatchdog(t *testing.T) 
 	// re-activates while the stream is healthy (must not arm a watchdog that falsely fires)
 	actResp := mustPut(t, ts.URL+"/api/"+username+"/groups/1", `{"stream":{"active":true}}`)
 	actResp.Body.Close()
+	s.stream.mu.Lock()
+	armedGen := s.stream.gen
+	s.stream.mu.Unlock()
 	s.MarkDTLSStreamUp()
 	reAct := mustPut(t, ts.URL+"/api/"+username+"/groups/1", `{"stream":{"active":true}}`)
 	reAct.Body.Close()
-	time.Sleep(140 * time.Millisecond)
 
-	// Then: no fallback — a further activation is still confirmed for real
+	// Then: the watchdog armed by the activation fires late and does not fall back
+	s.stream.watchdogFired(armedGen, s.log)
+	if s.stream.inFallback() {
+		t.Fatal("watchdog fired after the DTLS stream came up and fell back to REST")
+	}
+
+	// And: no fallback — a further activation is still confirmed for real
 	actResp2 := mustPut(t, ts.URL+"/api/"+username+"/groups/1", `{"stream":{"active":true}}`)
 	var act2 []map[string]map[string]any
 	json.NewDecoder(actResp2.Body).Decode(&act2)
@@ -936,12 +946,9 @@ func TestStreamState_genuineTimeoutFallsBack(t *testing.T) {
 
 	// When: armed but the TV never opens the DTLS stream.
 	ss.armWatchdog(true, log)
-	time.Sleep(80 * time.Millisecond)
 
-	// Then: the real safety net fired.
-	if !ss.inFallback() {
-		t.Fatal("genuine timeout with no stream-up should fall back to REST")
-	}
+	// Then: the real safety net fires.
+	waittest.For(t, "watchdog fallback", ss.inFallback)
 }
 
 // Lazy recovery: a latched REST fallback clears on the next activation attempt once

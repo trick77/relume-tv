@@ -2,7 +2,8 @@ package webui
 
 import (
 	"testing"
-	"time"
+
+	"github.com/trick77/ship/kit/waittest"
 )
 
 func TestHub_RingBufferDropsOldest(t *testing.T) {
@@ -49,11 +50,7 @@ func TestHub_SnapshotEvictsWhenFull(t *testing.T) {
 		}
 		close(flooded)
 	}()
-	select {
-	case <-flooded:
-	case <-time.After(2 * time.Second):
-		t.Fatal("PublishEvent blocked on a full subscriber")
-	}
+	waittest.Done(t, "PublishEvent returns on a full subscriber", flooded)
 
 	// When
 	h.SetSnapshot(Snapshot{Version: "fresh"})

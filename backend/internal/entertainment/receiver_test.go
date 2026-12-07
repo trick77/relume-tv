@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/pion/dtls/v3"
+	"github.com/trick77/ship/kit/waittest"
+
 	"github.com/trick77/relume-tv/internal/huestream"
 )
 
@@ -20,7 +22,7 @@ import (
 func TestReceiver_decodesStreamOverDTLS(t *testing.T) {
 	const identity = "tvuser"
 	psk := []byte{0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C}
-	const port = 32100
+	port := freeUDPPort(t)
 
 	frames := make(chan *huestream.Frame, 4)
 	r := &Receiver{
@@ -38,12 +40,12 @@ func TestReceiver_decodesStreamOverDTLS(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = r.Run(ctx) }()
+	runErr := make(chan error, 1)
+	go func() { runErr <- r.Run(ctx) }()
 
-	// Wait for the listener to come up, then connect a DTLS-PSK client.
+	// Wait for the listener to come up: a DTLS-PSK client completes its handshake.
 	var conn *dtls.Conn
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	waitDTLSReady(t, runErr, func(hctx context.Context) error {
 		// SA1019: pion/dtls v3 deprecates Dial and Config in favour of the
 		// options API. Migrating the test client is a behaviour change to the
 		// DTLS handshake path and belongs in its own change, not a lint pass.
@@ -56,29 +58,70 @@ func TestReceiver_decodesStreamOverDTLS(t *testing.T) {
 				CipherSuites:         []dtls.CipherSuiteID{dtls.TLS_PSK_WITH_AES_128_GCM_SHA256},
 				ExtendedMasterSecret: dtls.DisableExtendedMasterSecret,
 			})
-		if err == nil {
-			conn = c
-			break
+		if err != nil {
+			return err
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("dtls dial: %v", err)
+		// pion's Dial does not handshake; the handshake is the readiness check.
+		if err := c.HandshakeContext(hctx); err != nil {
+			_ = c.Close()
+			return err
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		conn = c
+		return nil
+	})
 	defer conn.Close()
 
 	if _, err := conn.Write(v1FrameLightsSixEleven()); err != nil {
 		t.Fatalf("write frame: %v", err)
 	}
 
-	select {
-	case f := <-frames:
-		if len(f.Channels) != 2 || f.Channels[0].ID != 6 || f.Channels[1].ID != 11 {
-			t.Fatalf("decoded channels = %+v", f.Channels)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for a decoded frame")
+	f := waittest.Recv(t, "decoded frame", frames)
+	if len(f.Channels) != 2 || f.Channels[0].ID != 6 || f.Channels[1].ID != 11 {
+		t.Fatalf("decoded channels = %+v", f.Channels)
 	}
+}
+
+// freeUDPPort returns a loopback UDP port that was free a moment ago. Receiver.Run
+// maps port 0 to its default, so the test picks the port and passes it in.
+func freeUDPPort(t *testing.T) int {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pick udp port: %v", err)
+	}
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+	_ = pc.Close()
+	return port
+}
+
+// dtlsAttempt bounds one readiness handshake, so a datagram sent before the
+// listener was up costs one retry, not the whole hang guard.
+const dtlsAttempt = 500 * time.Millisecond
+
+// waitDTLSReady retries a DTLS handshake (try) until one completes; the listener
+// comes up asynchronously in Run. It fails the test at once when Run returned
+// (e.g. the port picked by freeUDPPort was taken meanwhile), and after
+// waittest.HangGuard otherwise.
+func waitDTLSReady(t *testing.T, runErr <-chan error, try func(context.Context) error) {
+	t.Helper()
+	guard := waittest.Context(t)
+	var last error
+	defer func() {
+		if t.Failed() && last != nil {
+			t.Logf("last handshake attempt: %v", last)
+		}
+	}()
+	waittest.For(t, "dtls receiver ready", func() bool {
+		select {
+		case err := <-runErr:
+			t.Fatalf("receiver Run returned early: %v", err)
+		default:
+		}
+		ctx, cancel := context.WithTimeout(guard, dtlsAttempt)
+		defer cancel()
+		last = try(ctx)
+		return last == nil
+	})
 }
 
 // TestReceiver_slowSinkDropsFramesWithoutBlocking verifies the bounded queue (L2):
@@ -113,11 +156,7 @@ func TestReceiver_slowSinkDropsFramesWithoutBlocking(t *testing.T) {
 	client.Close() // reader sees EOF, closes the queue
 
 	close(gate) // release the sink; forwarder drains whatever is still queued
-	select {
-	case <-handleDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("handle did not return")
-	}
+	waittest.Done(t, "handle returned", handleDone)
 
 	got := atomic.LoadInt32(&delivered)
 	if got >= sent {
@@ -151,7 +190,7 @@ func (l *eventLog) wait(t *testing.T, want string) {
 		if got != want {
 			t.Fatalf("event = %q, want %q (all so far: %v)", got, want, l.all())
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(waittest.HangGuard):
 		t.Fatalf("timed out waiting for event %q (all so far: %v)", want, l.all())
 	}
 }
@@ -163,7 +202,8 @@ func (l *eventLog) all() []string {
 }
 
 func TestReceiver_idleSessionClosesAndFiresStopOnce(t *testing.T) {
-	// Given: a receiver with a short idle timeout and a TV that goes silent
+	// Given: a receiver with a short idle timeout and a TV that connects but sends
+	// nothing (the read deadline is armed from the start, no frame needed)
 	events := newEventLog()
 	r := &Receiver{
 		log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -176,19 +216,12 @@ func TestReceiver_idleSessionClosesAndFiresStopOnce(t *testing.T) {
 	handleDone := make(chan struct{})
 	go func() { r.handle(context.Background(), server); close(handleDone) }()
 	events.wait(t, "start")
-	if _, err := client.Write(v1FrameLightsSixEleven()); err != nil {
-		t.Fatalf("write: %v", err)
-	}
 
-	// When: no further frames arrive (the client never closes)
+	// When: no frame arrives (the client never closes)
 
 	// Then: the session ends on its own and OnStreamStop fires exactly once
 	events.wait(t, "stop")
-	select {
-	case <-handleDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("handle did not return after the idle timeout")
-	}
+	waittest.Done(t, "handle returned after the idle timeout", handleDone)
 	if got := events.all(); len(got) != 2 {
 		t.Fatalf("events = %v; want exactly [start stop]", got)
 	}
@@ -220,7 +253,7 @@ func TestReceiver_newSessionStopsThePreviousOneBeforeStarting(t *testing.T) {
 
 	clientB.Close()
 	events.wait(t, "stop "+serverB.RemoteAddr().String())
-	<-doneB
+	waittest.Done(t, "second session handle returned", doneB)
 }
 
 // v1FrameLightsSixEleven builds a minimal HueStream v1 RGB frame for lights 6/11.

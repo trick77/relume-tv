@@ -68,6 +68,8 @@ type LightProvider struct {
 	refresh      chan struct{}
 	lastErr      error
 	lastStaleLog time.Time
+	// waiters counts callers blocked on refresh; tests wait on it instead of sleeping.
+	waiters int
 
 	// Optimistic REST control: the TV's per-light writes are acknowledged
 	// immediately (see SetLightV1) and forwarded to the Hue Bridge Pro asynchronously
@@ -139,9 +141,11 @@ func (p *LightProvider) LightsV1() (map[string]any, error) {
 		// The first fetch is in flight: wait for it rather than piling a second Pro
 		// request on top, then serve whatever it produced.
 		done := p.refresh
+		p.waiters++
 		p.mu.Unlock()
 		<-done
 		p.mu.Lock()
+		p.waiters--
 		defer p.mu.Unlock()
 		if p.cached != nil {
 			return p.cached, nil

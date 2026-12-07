@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/trick77/ship/kit/waittest"
+
 	"github.com/trick77/relume-tv/internal/bridgepro"
 	"github.com/trick77/relume-tv/internal/huestream"
 )
@@ -544,13 +546,7 @@ func TestProStreamer_resolvesProTargetLive(t *testing.T) {
 
 	s.Start("tv")
 	defer s.Stop("tv")
-	deadline := time.Now().Add(2 * time.Second)
-	for s.Path() != "dtls" && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if s.Path() != "dtls" {
-		t.Fatalf("path = %q after pairing, want dtls (resolver should have engaged DTLS)", s.Path())
-	}
+	waittest.For(t, "dtls path after pairing (resolver engages DTLS)", func() bool { return s.Path() == "dtls" })
 	if got, _ := dialedHost.Load().(string); got != "10.0.0.42" {
 		t.Fatalf("dialed host = %q, want 10.0.0.42 (the live-resolved target, not a construction snapshot)", got)
 	}
@@ -576,13 +572,7 @@ func TestProStreamer_teardownStopsTheStartingClient(t *testing.T) {
 
 	// Establish on client A.
 	s.Start("tv")
-	deadline := time.Now().Add(2 * time.Second)
-	for s.Path() != "dtls" && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if s.Path() != "dtls" {
-		t.Fatalf("path = %q, want dtls", s.Path())
-	}
+	waittest.For(t, "dtls path", func() bool { return s.Path() == "dtls" })
 
 	// The resolver now points at a different client/host (a proWatcher IP-change SetPro)…
 	useB.Store(true)
@@ -684,11 +674,7 @@ func TestProStreamer_stopCancelsInFlightDial(t *testing.T) {
 	stopReturned := make(chan struct{})
 	go func() { s.Stop("tv"); close(stopReturned) }()
 
-	select {
-	case <-stopReturned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Stop hung — in-flight dial was not cancelled by the run ctx")
-	}
+	waittest.Done(t, "Stop returns with the in-flight dial cancelled by the run ctx", stopReturned)
 
 	select {
 	case <-done:
@@ -702,7 +688,7 @@ func TestProStreamer_stopCancelsInFlightDial(t *testing.T) {
 // → send loop. A pushed TV frame for v1 light 1 must arrive re-encoded as a v2 frame
 // on the bridge-assigned channel 5.
 func TestProStreamer_dtlsLoopback(t *testing.T) {
-	const port = 32200
+	port := freeUDPPort(t)
 	const appKey = "proapp"
 	clientKey := []byte("0123456789abcdef")
 
@@ -721,21 +707,17 @@ func TestProStreamer_dtlsLoopback(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = recv.Run(ctx) }()
+	runErr := make(chan error, 1)
+	go func() { runErr <- recv.Run(ctx) }()
 
-	// Wait until the receiver accepts a DTLS-PSK client.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		c, err := dialPro(context.Background(), "127.0.0.1", port, appKey, clientKey)
+	// Wait until the receiver completes a DTLS-PSK handshake (dialPro handshakes).
+	waitDTLSReady(t, runErr, func(hctx context.Context) error {
+		c, err := dialPro(hctx, "127.0.0.1", port, appKey, clientKey)
 		if err == nil {
 			_ = c.Close()
-			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("receiver not ready: %v", err)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		return err
+	})
 
 	pro := oneLightPro()
 	s := quietStreamer(pro, nil)
@@ -744,16 +726,17 @@ func TestProStreamer_dtlsLoopback(t *testing.T) {
 	s.Start("tv")
 	defer s.Stop("tv")
 
-	// Keep pushing the frame until the send loop is established and a frame arrives.
+	// Keep pushing until the frame arrives: a re-establish resets the latest colours,
+	// so one push could be lost. Push does nothing useful before the DTLS path is up.
 	push := func() {
 		s.Push("tv", &huestream.Frame{
 			ColorSpace: huestream.ColorSpaceXY,
 			Channels:   []huestream.Channel{{ID: 1, A: 0x4000, B: 0x6000, C: 0x8000}},
 		})
 	}
-	tick := time.NewTicker(20 * time.Millisecond)
+	guard := waittest.Context(t)
+	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
-	timeout := time.After(6 * time.Second)
 	for {
 		select {
 		case f := <-frames:
@@ -768,8 +751,8 @@ func TestProStreamer_dtlsLoopback(t *testing.T) {
 			}
 		case <-tick.C:
 			push()
-		case <-timeout:
-			t.Fatal("timed out waiting for a v2 frame on channel 5")
+		case <-guard.Done():
+			t.Fatal("v2 frame on channel 5: not reached")
 		}
 	}
 }
