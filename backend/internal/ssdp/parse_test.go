@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/trick77/ship/kit/waittest"
+
 	"github.com/trick77/relume-tv/internal/config"
 )
 
@@ -192,15 +194,25 @@ func udpPair(t *testing.T) (server *net.UDPConn, client *net.UDPConn) {
 	return server, client
 }
 
-// readAll drains datagrams from conn until a short read deadline expires.
-func readAll(t *testing.T, conn *net.UDPConn) []string {
+// readAll returns every datagram server sent to client so far. handle sends
+// synchronously, so the test then sends a sentinel on the same loopback path and
+// reads until it arrives: everything before it is a response, without waiting
+// for the socket to go quiet.
+func readAll(t *testing.T, server, client *net.UDPConn) []string {
 	t.Helper()
+	const sentinel = "readAll-sentinel"
+	if _, err := server.WriteToUDP([]byte(sentinel), client.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatalf("send sentinel: %v", err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(waittest.HangGuard))
 	var out []string
 	buf := make([]byte, 4096)
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-		n, _, err := conn.ReadFromUDP(buf)
+		n, _, err := client.ReadFromUDP(buf)
 		if err != nil {
+			t.Fatalf("read responses: %v (got so far: %q)", err, out)
+		}
+		if string(buf[:n]) == sentinel {
 			return out
 		}
 		out = append(out, string(buf[:n]))
@@ -218,7 +230,7 @@ func TestHandle_answersMSearchWithAllVariants(t *testing.T) {
 	r.handle(server, src, []byte("M-SEARCH * HTTP/1.1\r\nMAN: \"ssdp:discover\"\r\nST: ssdp:all\r\n\r\n"))
 
 	// Then: one 200 OK per advertised variant, sent to the querying address
-	got := readAll(t, client)
+	got := readAll(t, server, client)
 	if len(got) != 3 {
 		t.Fatalf("got %d responses, want one per SSDP variant (3): %q", len(got), got)
 	}
@@ -266,7 +278,7 @@ func TestHandle_ignoresNonMSearchDatagrams(t *testing.T) {
 	r.handle(server, src, []byte("NOTIFY * HTTP/1.1\r\nNTS: ssdp:alive\r\nNT: upnp:rootdevice\r\n\r\n"))
 
 	// Then: answering someone else's NOTIFY would spam the network
-	if got := readAll(t, client); len(got) != 0 {
+	if got := readAll(t, server, client); len(got) != 0 {
 		t.Fatalf("responded to a NOTIFY with %d datagrams: %q", len(got), got)
 	}
 	// It is still logged in debug mode — that is what the observer is for.
@@ -288,7 +300,7 @@ func TestHandle_withDebugOffSendsResponsesButLogsNothing(t *testing.T) {
 	r.handle(server, src, []byte("M-SEARCH * HTTP/1.1\r\nST: upnp:rootdevice\r\n\r\n"))
 
 	// Then: discovery still works, it is just quiet
-	if got := readAll(t, client); len(got) != 1 {
+	if got := readAll(t, server, client); len(got) != 1 {
 		t.Fatalf("got %d responses, want 1 (the rootdevice variant only)", len(got))
 	}
 	if buf.Len() != 0 {

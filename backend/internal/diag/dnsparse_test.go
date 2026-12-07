@@ -300,11 +300,12 @@ func TestInspect_emptyQuestionListLogsNothing(t *testing.T) {
 
 func TestDeadline_isOneSecondAhead(t *testing.T) {
 	// Given / When: the read deadline that keeps Run responsive to ctx cancellation
+	before := time.Now()
 	d := deadline()
+	after := time.Now()
 
-	// Then
-	remaining := time.Until(d)
-	if remaining <= 0 || remaining > 1100*time.Millisecond {
-		t.Fatalf("deadline is %v ahead, want ~1s", remaining)
+	// Then: one second after the clock reading deadline took
+	if d.Before(before.Add(time.Second)) || d.After(after.Add(time.Second)) {
+		t.Fatalf("deadline is %v after the call started, want 1s", d.Sub(before))
 	}
 }

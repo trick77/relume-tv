@@ -3,7 +3,8 @@ package diag
 import (
 	"net"
 	"testing"
-	"time"
+
+	"github.com/trick77/ship/kit/waittest"
 )
 
 func TestShouldLogMDNS_keepsDefaultHueOnly(t *testing.T) {
@@ -54,9 +55,5 @@ func TestReadName_terminatesOnPointerLoop(t *testing.T) {
 		}
 		close(done)
 	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("readName did not terminate on a pointer loop")
-	}
+	waittest.Done(t, "readName terminates on a pointer loop", done)
 }

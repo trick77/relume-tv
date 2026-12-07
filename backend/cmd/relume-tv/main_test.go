@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/trick77/ship/kit/waittest"
+
 	"github.com/trick77/relume-tv/internal/bridgepro"
 	"github.com/trick77/relume-tv/internal/config"
 )
@@ -767,11 +769,7 @@ func TestServeContext_endsOnSIGTERMAndOnCancel(t *testing.T) {
 	}
 
 	// Then
-	select {
-	case <-ctx.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("serve context did not end on SIGTERM")
-	}
+	waittest.Done(t, "serve context ends on SIGTERM", ctx.Done())
 
 	// And: cancel alone ends a fresh one
 	ctx2, cancel2 := serveContext()

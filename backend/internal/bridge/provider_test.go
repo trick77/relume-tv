@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/trick77/ship/kit/waittest"
+
 	"github.com/trick77/relume-tv/internal/bridgepro"
 	"github.com/trick77/relume-tv/internal/clipv1"
 )
@@ -180,7 +182,7 @@ func TestSetLightV1_isAsyncAndForwards(t *testing.T) {
 	}
 
 	// Then: it is eventually forwarded to the Hue Bridge Pro (asynchronously)
-	waitFor(t, func() bool { return len(fc.seen()) == 1 })
+	waittest.For(t, "write forwarded", func() bool { return len(fc.seen()) == 1 })
 	if got := fc.seen(); got[0] != 200 {
 		t.Fatalf("forwarded mirek = %v, want [200]", got)
 	}
@@ -194,7 +196,7 @@ func TestSetLightV1_coalescesToLatestPerLight(t *testing.T) {
 
 	// When: the first write starts the drain and blocks inside SetLight
 	p.SetLightV1("1", map[string]any{"ct": 1})
-	waitFor(t, func() bool {
+	waittest.For(t, "drain blocked in the first SetLight", func() bool {
 		fc.mu.Lock()
 		defer fc.mu.Unlock()
 		return fc.n == 1 // drain goroutine is now blocked in the first SetLight
@@ -207,7 +209,7 @@ func TestSetLightV1_coalescesToLatestPerLight(t *testing.T) {
 	// Then: releasing the gate forwards only the first and the latest — the
 	// intermediate frames (2,3,4) are coalesced away.
 	close(gate)
-	waitFor(t, func() bool { return len(fc.seen()) == 2 })
+	waittest.For(t, "two writes forwarded", func() bool { return len(fc.seen()) == 2 })
 	got := fc.seen()
 	if len(got) != 2 || got[0] != 1 || got[1] != 5 {
 		t.Fatalf("forwarded mirek = %v, want [1 5] (intermediate frames coalesced)", got)
@@ -227,7 +229,7 @@ func TestSetLightV1_firesOnCoalesce(t *testing.T) {
 
 	// When: the first write blocks the drain, then more states for the SAME light queue
 	p.SetLightV1("1", map[string]any{"ct": 1})
-	waitFor(t, func() bool {
+	waittest.For(t, "drain blocked in the first SetLight", func() bool {
 		fc.mu.Lock()
 		defer fc.mu.Unlock()
 		return fc.n == 1 // drain is now blocked inside the first SetLight
@@ -258,7 +260,7 @@ func TestSetLightV1_firesOnForwardErr(t *testing.T) {
 	}
 
 	// Then: OnForwardErr fires for the failed Pro write
-	waitFor(t, func() bool { return errs.Load() == 1 })
+	waittest.For(t, "OnForwardErr fired", func() bool { return errs.Load() == 1 })
 }
 
 // Close is the shutdown fence: the write in flight finishes before it returns, the
@@ -270,7 +272,7 @@ func TestClose_waitsForTheWriteInFlightAndDropsTheRest(t *testing.T) {
 	fc := &fakeClient{gate: gate}
 	p := newTestProvider(fc)
 	p.SetLightV1("1", map[string]any{"ct": 1})
-	waitFor(t, func() bool { return fc.calls() == 1 })
+	waittest.For(t, "first write in flight", func() bool { return fc.calls() == 1 })
 	p.SetLightV1("1", map[string]any{"ct": 2})
 	p.SetLightV1("2", map[string]any{"ct": 3})
 
@@ -279,7 +281,7 @@ func TestClose_waitsForTheWriteInFlightAndDropsTheRest(t *testing.T) {
 		t.Fatal("Close = true while a write is still in flight")
 	}
 	closed := make(chan bool, 1)
-	go func() { closed <- p.Close(2 * time.Second) }()
+	go func() { closed <- p.Close(waittest.HangGuard) }()
 	select {
 	case <-closed:
 		t.Fatal("Close returned before the write in flight finished")
@@ -288,7 +290,7 @@ func TestClose_waitsForTheWriteInFlightAndDropsTheRest(t *testing.T) {
 	close(gate)
 
 	// Then: it returns once that write is done, and nothing else is forwarded
-	if !<-closed {
+	if !waittest.Recv(t, "Close returned", closed) {
 		t.Fatal("Close = false after the write in flight finished")
 	}
 	p.SetLightV1("1", map[string]any{"ct": 4}) // dropped synchronously: no drain starts
@@ -312,12 +314,12 @@ func TestClose_dropsTheRestOfATakenBatch(t *testing.T) {
 	p.pending = map[string]map[string]any{"1": {"ct": 1}, "2": {"ct": 2}}
 	p.drained = make(chan struct{})
 	go p.drain(p.drained)
-	waitFor(t, func() bool { return fc.calls() == 1 })
+	waittest.For(t, "first write in flight", func() bool { return fc.calls() == 1 })
 
 	// When: Close runs, then the write in flight finishes
 	p.Close(0)
 	close(gate)
-	if !p.Close(2 * time.Second) {
+	if !p.Close(waittest.HangGuard) {
 		t.Fatal("drain did not finish")
 	}
 
@@ -334,14 +336,14 @@ func TestClose_dropsAWriteWhoseFetchOutlastsIt(t *testing.T) {
 	lc := &lightsClient{lights: []bridgepro.Light{colorLight("uuid-a")}, gate: gate}
 	p := &LightProvider{client: lc, pending: map[string]map[string]any{}}
 	p.SetLightV1("1", map[string]any{"ct": 200})
-	waitFor(t, func() bool { return lc.n() == 1 })
+	waittest.For(t, "light-list fetch in flight", func() bool { return lc.n() == 1 })
 
 	// When: the fence runs out while the fetch is in flight, then the fetch returns
 	if p.Close(0) {
 		t.Fatal("Close = true with the fetch in flight")
 	}
 	close(gate)
-	if !p.Close(2 * time.Second) {
+	if !p.Close(waittest.HangGuard) {
 		t.Fatal("drain did not finish")
 	}
 
@@ -354,18 +356,6 @@ func TestClose_dropsAWriteWhoseFetchOutlastsIt(t *testing.T) {
 	if lc.writes != 0 {
 		t.Fatalf("SetLight calls = %d after Close, want 0", lc.writes)
 	}
-}
-
-func waitFor(t *testing.T, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatal("condition not met within deadline")
 }
 
 // lightsClient serves a scripted Lights() result. Each call blocks on gate (if
@@ -419,20 +409,14 @@ func TestLightsV1_lookupsDoNotWaitOnAnInFlightProFetch(t *testing.T) {
 	// When: a TV poll triggers the (hanging) fetch
 	fetched := make(chan struct{})
 	go func() { defer close(fetched); _, _ = p.LightsV1() }()
-	for c.n() == 0 {
-		time.Sleep(time.Millisecond)
-	}
+	waittest.For(t, "Pro fetch started", func() bool { return c.n() > 0 })
 
-	// Then: id lookups (the DTLS path) return immediately while the fetch hangs
+	// Then: id lookups (the DTLS path) return while the fetch hangs
 	done := make(chan struct{})
 	go func() { defer close(done); p.UUIDForV1("1"); p.V1ForUUID("uuid-1") }()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("UUIDForV1/V1ForUUID blocked behind the Pro fetch")
-	}
+	waittest.Done(t, "UUIDForV1/V1ForUUID return while the Pro fetch hangs", done)
 	close(gate)
-	<-fetched
+	waittest.Done(t, "LightsV1 returned", fetched)
 }
 
 func TestLightsV1_concurrentPollsShareOneProFetch(t *testing.T) {
@@ -448,12 +432,15 @@ func TestLightsV1_concurrentPollsShareOneProFetch(t *testing.T) {
 		wg.Add(1)
 		go func() { defer wg.Done(); results[i], _ = p.LightsV1() }()
 	}
-	for c.n() == 0 {
-		time.Sleep(time.Millisecond)
-	}
-	time.Sleep(20 * time.Millisecond) // let the other two reach the wait
+	waittest.For(t, "two polls waiting on the in-flight fetch", func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.waiters == 2
+	})
 	close(gate)
-	wg.Wait()
+	polled := make(chan struct{})
+	go func() { wg.Wait(); close(polled) }()
+	waittest.Done(t, "all polls returned", polled)
 
 	// Then: one Pro request, every caller got the list
 	if c.n() != 1 {
@@ -492,8 +479,8 @@ func TestLightsV1_servesLastKnownListWhenRefreshFails(t *testing.T) {
 	}
 	// A background refresh was attempted, and its failure pushes the next retry a
 	// TTL out instead of firing on the very next poll.
-	waitFor(t, func() bool { return c.n() == 2 })
-	waitFor(t, func() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.refresh == nil })
+	waittest.For(t, "background refresh attempted", func() bool { return c.n() == 2 })
+	waittest.For(t, "refresh finished", func() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.refresh == nil })
 	if _, err := p.LightsV1(); err != nil {
 		t.Fatalf("LightsV1 after failed refresh: %v", err)
 	}
@@ -524,13 +511,9 @@ func TestLightsV1_staleCacheIsServedWithoutWaitingOnTheRefresh(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); _, _ = p.LightsV1() }()
 
-	// Then: it returns at once (the refresh runs in the background)
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("LightsV1 waited on the Pro although a cached list existed")
-	}
-	waitFor(t, func() bool { return c.n() == 2 })
+	// Then: it returns while the Pro hangs (the refresh runs in the background)
+	waittest.Done(t, "LightsV1 returns while the Pro refresh hangs", done)
+	waittest.For(t, "background refresh started", func() bool { return c.n() == 2 })
 	close(gate)
 }
 
