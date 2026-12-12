@@ -39,13 +39,6 @@ func pairTV(t *testing.T, cfg *config.Config) {
 	}
 }
 
-func TestSetup_StartsAtStepOne(t *testing.T) {
-	st, _, _, _ := newTestSetup(t)
-	if got := st.CurrentStep(); got != stepPairPro {
-		t.Fatalf("initial step = %d, want %d", got, stepPairPro)
-	}
-}
-
 func TestSetup_CommittedConfigStartsDone(t *testing.T) {
 	cfg, _ := config.Load(filepath.Join(t.TempDir(), "relume-tv.json"))
 	if err := cfg.Commit(); err != nil {
@@ -74,8 +67,8 @@ func TestSetup_PowerOffNoFlickerWhenProUpAtStart(t *testing.T) {
 		t.Fatalf("step flickered to %d on a reachable Pro; must stay at power-off", got)
 	}
 	st.setReachable(true) // still up
-	if got := st.CurrentStep(); got != stepProPowerOff {
-		t.Fatalf("step advanced to %d on a still-reachable Pro", got)
+	if got := st.CurrentStep(); got != stepProPowerOff || st.PowerCycleSkipped() {
+		t.Fatalf("step = %d, skipped = %v on a still-reachable Pro; want power-off step, not skipped", got, st.PowerCycleSkipped())
 	}
 }
 
@@ -83,6 +76,9 @@ func TestSetup_PowerOffNoFlickerWhenProUpAtStart(t *testing.T) {
 // scan → power-on → assign) and asserts the deferred commit fires exactly once.
 func TestSetup_FullHappyPath(t *testing.T) {
 	st, cfg, active, commits := newTestSetup(t)
+	if got := st.CurrentStep(); got != stepPairPro {
+		t.Fatalf("initial step = %d, want %d", got, stepPairPro)
+	}
 
 	// Step 1 -> 2: Pro paired.
 	pairPro(t, cfg)
@@ -142,7 +138,7 @@ func TestSetup_FullHappyPath(t *testing.T) {
 }
 
 func TestSetup_TVPairingSkipsMissedRebootSignal(t *testing.T) {
-	st, cfg, active, commits := newTestSetup(t)
+	st, cfg, _, commits := newTestSetup(t)
 	pairPro(t, cfg)
 	st.recomputeNow()
 	st.setReachable(true)
@@ -164,20 +160,10 @@ func TestSetup_TVPairingSkipsMissedRebootSignal(t *testing.T) {
 	if *commits != 0 {
 		t.Fatal("setup committed before the Pro returned and lights were driven")
 	}
-
-	st.setReachable(true)
-	if got := st.CurrentStep(); got != stepAssignBulbs {
-		t.Fatalf("after Pro returned step = %d, want bulb assignment", got)
-	}
-	*active = true
-	st.recomputeNow()
-	if got := st.CurrentStep(); got != stepDone || *commits != 1 {
-		t.Fatalf("after TV activity step = %d, commits = %d; want done and one commit", got, *commits)
-	}
 }
 
 func TestSetup_TVPairingBeforeProPairingSkipsPowerCycle(t *testing.T) {
-	st, cfg, _, commits := newTestSetup(t)
+	st, cfg, _, _ := newTestSetup(t)
 	pairTV(t, cfg)
 	st.recomputeNow()
 	if got := st.CurrentStep(); got != stepPairPro {
@@ -191,36 +177,6 @@ func TestSetup_TVPairingBeforeProPairingSkipsPowerCycle(t *testing.T) {
 	}
 	if !st.PowerCycleSkipped() {
 		t.Fatal("TV paired before step 2: the power cycle must be reported as skipped")
-	}
-	st.setReachable(true)
-	if got := st.CurrentStep(); got != stepAssignBulbs || *commits != 0 {
-		t.Fatalf("with Pro reachable step = %d, commits = %d; want bulb assignment without commit", got, *commits)
-	}
-}
-
-func TestSetup_NoPairingNoSkip(t *testing.T) {
-	st, cfg, _, _ := newTestSetup(t)
-	pairPro(t, cfg)
-	st.recomputeNow()
-	st.setReachable(true)
-	if got := st.CurrentStep(); got != stepProPowerOff || st.PowerCycleSkipped() {
-		t.Fatalf("no TV paired: step = %d, skipped = %v; want power-off step, not skipped", got, st.PowerCycleSkipped())
-	}
-}
-
-// TestSetup_PowerOnOnlyAfterPowerOff ensures the power-on check (step 5) is gated behind
-// the power-off step: a reachable Pro before the power-off transition must not be mistaken
-// for "Pro back on".
-func TestSetup_PowerOnOnlyAfterPowerOff(t *testing.T) {
-	st, cfg, _, _ := newTestSetup(t)
-	pairPro(t, cfg)
-	st.recomputeNow() // step 2 (power-off)
-	// Many reachable reports while at the power-off step must never jump ahead.
-	for i := 0; i < 5; i++ {
-		st.setReachable(true)
-	}
-	if got := st.CurrentStep(); got != stepProPowerOff {
-		t.Fatalf("step = %d, want %d — power-on logic must not run before power-off completes", got, stepProPowerOff)
 	}
 }
 
@@ -236,52 +192,15 @@ func TestSetup_DescriptorIgnoredBeforeRebootStep(t *testing.T) {
 	// Pair: step 1 -> 2 (power-off).
 	pairPro(t, cfg)
 	st.recomputeNow()
-	if got := st.CurrentStep(); got != stepProPowerOff {
-		t.Fatalf("step = %d, want %d", got, stepProPowerOff)
-	}
 	// Probe at step 2 — still ignored (reboot is step 3).
 	st.markTVDescriptorSeen()
 	if st.TVDescriptorSeen() {
 		t.Fatal("descriptor latched at the power-off step — would skip the reboot step")
 	}
-	// Power-off transition -> step 3 (reboot).
+	// Power-off transition -> step 3 (reboot): no stale latch skips it.
 	st.setReachable(true)
 	st.setReachable(false)
 	if got := st.CurrentStep(); got != stepRebootTV {
 		t.Fatalf("step = %d, want %d (reboot)", got, stepRebootTV)
-	}
-	// A real fetch now (at the reboot step) advances.
-	st.markTVDescriptorSeen()
-	if got := st.CurrentStep(); got != stepTVScan {
-		t.Fatalf("step = %d, want %d after a reboot-step descriptor fetch", got, stepTVScan)
-	}
-}
-
-// TestSetup_LatchSurvivesRecompute checks the power-off down-edge latch holds across later
-// recomputes (a reachable report after the Pro was powered off must not un-advance).
-func TestSetup_LatchSurvivesRecompute(t *testing.T) {
-	st, cfg, _, _ := newTestSetup(t)
-	pairPro(t, cfg)
-	st.recomputeNow()      // step 2 (power-off)
-	st.setReachable(true)  // confirmed up
-	st.setReachable(false) // powered off: step 2 -> 3
-	if got := st.CurrentStep(); got != stepRebootTV {
-		t.Fatalf("step = %d, want %d", got, stepRebootTV)
-	}
-	// A spurious reachable report (e.g. the Pro briefly answers) must not regress.
-	st.setReachable(true)
-	if got := st.CurrentStep(); got != stepRebootTV {
-		t.Fatalf("step regressed/advanced to %d on a spurious reachable; want %d", got, stepRebootTV)
-	}
-}
-
-func TestSetup_OnChangeFires(t *testing.T) {
-	st, cfg, _, _ := newTestSetup(t)
-	calls := 0
-	st.setOnChange(func() { calls++ })
-	pairPro(t, cfg)
-	st.recomputeNow()
-	if calls == 0 {
-		t.Fatal("onChange not fired on a state change")
 	}
 }

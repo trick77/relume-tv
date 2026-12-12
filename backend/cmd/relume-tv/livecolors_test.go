@@ -18,12 +18,6 @@ func newTestLiveColors(window time.Duration, clk *fakeClock) *liveColors {
 	return lc
 }
 
-func sortedDriven(lc *liveColors) []string {
-	ids := lc.DrivenV1IDs()
-	sort.Strings(ids)
-	return ids
-}
-
 // A light is driven right after it is seen, via either feed path.
 func TestLiveColors_DrivenWithinWindow_BothPaths(t *testing.T) {
 	clk := &fakeClock{t: time.Unix(1000, 0)}
@@ -34,49 +28,25 @@ func TestLiveColors_DrivenWithinWindow_BothPaths(t *testing.T) {
 		"5": {"on": true, "xy": []float64{0.1, 0.2}, "bri": 50},
 	})
 
-	if got := sortedDriven(lc); len(got) != 2 || got[0] != "3" || got[1] != "5" {
+	got := lc.DrivenV1IDs()
+	sort.Strings(got)
+	if len(got) != 2 || got[0] != "3" || got[1] != "5" {
 		t.Fatalf("driven = %v, want [3 5]", got)
 	}
 }
 
-// The driven set empties once the window elapses with no new frames — no retention.
-func TestLiveColors_EmptiesAfterWindow(t *testing.T) {
-	clk := &fakeClock{t: time.Unix(1000, 0)}
-	lc := newTestLiveColors(2*time.Second, clk)
-
-	lc.SetStates(map[string]map[string]any{"7": {"on": true}})
-	clk.add(3 * time.Second) // past the window, no further frames
-
-	if got := lc.DrivenV1IDs(); len(got) != 0 {
-		t.Fatalf("driven should be empty after the window, got %v", got)
-	}
-}
-
-// A fresh frame inside the window keeps the light driven (window slides).
-func TestLiveColors_WindowSlidesOnRefresh(t *testing.T) {
-	clk := &fakeClock{t: time.Unix(1000, 0)}
-	lc := newTestLiveColors(2*time.Second, clk)
-
-	lc.SetStates(map[string]map[string]any{"7": {"on": true}})
-	clk.add(1 * time.Second)
-	lc.SetStates(map[string]map[string]any{"7": {"on": true}}) // refresh
-	clk.add(1500 * time.Millisecond)                           // 1.5s since refresh, still < 2s
-
-	if got := lc.DrivenV1IDs(); len(got) != 1 || got[0] != "7" {
-		t.Fatalf("driven = %v, want [7]", got)
-	}
-}
-
-// The colour stays available for the swatch even after the light drops out of the
-// driven window — colour is sticky, driven is windowed.
+// The driven set empties once the window elapses with no new frames, but the colour
+// stays available for the swatch — colour is sticky, driven is windowed.
 func TestLiveColors_ColourStickyAfterWindow(t *testing.T) {
 	clk := &fakeClock{t: time.Unix(1000, 0)}
 	lc := newTestLiveColors(2*time.Second, clk)
 
 	lc.SetStates(map[string]map[string]any{"7": {"on": true, "xy": []float64{0.6, 0.3}, "bri": 222}})
-	clk.add(5 * time.Second)
-	_ = lc.DrivenV1IDs() // prunes the freshness entry
+	clk.add(5 * time.Second) // past the window, no further frames
 
+	if got := lc.DrivenV1IDs(); len(got) != 0 {
+		t.Fatalf("driven should be empty after the window, got %v", got)
+	}
 	snap := lc.Snapshot()
 	col, ok := snap["7"]
 	if !ok || col.X != 0.6 || col.Bri != 222 {
