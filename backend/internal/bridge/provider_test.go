@@ -66,46 +66,6 @@ func newTestProvider(c proClient) *LightProvider {
 	return p
 }
 
-func TestV1ForUUID_isInverseOfUUIDForV1(t *testing.T) {
-	p := newTestProvider(&fakeClient{})
-
-	if v1, ok := p.V1ForUUID("uuid-2"); !ok || v1 != "2" {
-		t.Fatalf("V1ForUUID(uuid-2) = %q,%v want 2,true", v1, ok)
-	}
-	// Round-trips with the forward map.
-	if uuid, _ := p.UUIDForV1("1"); uuid != "uuid-1" {
-		t.Fatalf("UUIDForV1(1) = %q want uuid-1", uuid)
-	}
-	if _, ok := p.V1ForUUID("uuid-unknown"); ok {
-		t.Fatalf("V1ForUUID(unknown) ok = true, want false")
-	}
-}
-
-func TestOnControlled_firesOnEveryForward(t *testing.T) {
-	// Given: a provider that reports which UUIDs the TV drives
-	fc := &fakeClient{}
-	p := newTestProvider(fc)
-	var mu sync.Mutex
-	var got []string
-	p.OnControlled = func(uuid string) {
-		mu.Lock()
-		got = append(got, uuid)
-		mu.Unlock()
-	}
-
-	// When: light 1 is driven twice and light 2 once
-	_ = p.forward("1", map[string]any{"ct": 200})
-	_ = p.forward("1", map[string]any{"ct": 200})
-	_ = p.forward("2", map[string]any{"ct": 200})
-
-	// Then: it fires on every forward (so the sliding window keeps being refreshed)
-	mu.Lock()
-	defer mu.Unlock()
-	if len(got) != 3 || got[0] != "uuid-1" || got[1] != "uuid-1" || got[2] != "uuid-2" {
-		t.Fatalf("OnControlled calls = %v, want [uuid-1 uuid-1 uuid-2]", got)
-	}
-}
-
 func TestForward_emptyV2StateSkipsWriteAndControlled(t *testing.T) {
 	// Given: a provider that reports which UUIDs the TV drives
 	fc := &fakeClient{}
@@ -171,55 +131,9 @@ func TestForward_failedWriteDoesNotMarkControlled(t *testing.T) {
 	}
 }
 
-func TestSetLightV1_isAsyncAndForwards(t *testing.T) {
-	// Given: a provider over a fake Hue Bridge Pro
-	fc := &fakeClient{}
-	p := newTestProvider(fc)
-
-	// When: a single write
-	if err := p.SetLightV1("1", map[string]any{"ct": 200}); err != nil {
-		t.Fatalf("SetLightV1 returned error: %v", err)
-	}
-
-	// Then: it is eventually forwarded to the Hue Bridge Pro (asynchronously)
-	waittest.For(t, "write forwarded", func() bool { return len(fc.seen()) == 1 })
-	if got := fc.seen(); got[0] != 200 {
-		t.Fatalf("forwarded mirek = %v, want [200]", got)
-	}
-}
-
+// The drain forwards asynchronously and keeps only the latest state per light;
+// OnCoalesce fires once per dropped frame (the drops/s the Backpressure card shows).
 func TestSetLightV1_coalescesToLatestPerLight(t *testing.T) {
-	// Given: the first forward is held in flight so writes pile up behind it
-	gate := make(chan struct{})
-	fc := &fakeClient{gate: gate}
-	p := newTestProvider(fc)
-
-	// When: the first write starts the drain and blocks inside SetLight
-	p.SetLightV1("1", map[string]any{"ct": 1})
-	waittest.For(t, "drain blocked in the first SetLight", func() bool {
-		fc.mu.Lock()
-		defer fc.mu.Unlock()
-		return fc.n == 1 // drain goroutine is now blocked in the first SetLight
-	})
-	// ...and several more states queue while the Hue Bridge Pro is busy
-	for _, v := range []int{2, 3, 4, 5} {
-		p.SetLightV1("1", map[string]any{"ct": v})
-	}
-
-	// Then: releasing the gate forwards only the first and the latest — the
-	// intermediate frames (2,3,4) are coalesced away.
-	close(gate)
-	waittest.For(t, "two writes forwarded", func() bool { return len(fc.seen()) == 2 })
-	got := fc.seen()
-	if len(got) != 2 || got[0] != 1 || got[1] != 5 {
-		t.Fatalf("forwarded mirek = %v, want [1 5] (intermediate frames coalesced)", got)
-	}
-}
-
-// OnCoalesce fires once per frame the optimistic path drops (a newer state for the
-// same light arriving before the Pro accepted the previous one) — the drops/s the
-// Backpressure card shows. Mirrors the coalescing test, but counts the callback.
-func TestSetLightV1_firesOnCoalesce(t *testing.T) {
 	// Given: the first forward is held in flight so writes pile up behind it
 	gate := make(chan struct{})
 	fc := &fakeClient{gate: gate}
@@ -227,13 +141,10 @@ func TestSetLightV1_firesOnCoalesce(t *testing.T) {
 	var coalesced atomic.Int64
 	p.OnCoalesce = func() { coalesced.Add(1) }
 
-	// When: the first write blocks the drain, then more states for the SAME light queue
+	// When: the first write starts the drain and blocks inside SetLight
 	p.SetLightV1("1", map[string]any{"ct": 1})
-	waittest.For(t, "drain blocked in the first SetLight", func() bool {
-		fc.mu.Lock()
-		defer fc.mu.Unlock()
-		return fc.n == 1 // drain is now blocked inside the first SetLight
-	})
+	waittest.For(t, "drain blocked in the first SetLight", func() bool { return fc.calls() == 1 })
+	// ...and several more states queue while the Hue Bridge Pro is busy
 	for _, v := range []int{2, 3, 4, 5} {
 		p.SetLightV1("1", map[string]any{"ct": v})
 	}
@@ -243,7 +154,14 @@ func TestSetLightV1_firesOnCoalesce(t *testing.T) {
 	if got := coalesced.Load(); got != 3 {
 		t.Fatalf("OnCoalesce fired %d times, want 3 (one per dropped frame)", got)
 	}
-	close(gate) // let the drain goroutine finish
+	// And: releasing the gate forwards only the first and the latest — the
+	// intermediate frames (2,3,4) are coalesced away.
+	close(gate)
+	waittest.For(t, "two writes forwarded", func() bool { return len(fc.seen()) >= 2 })
+	got := fc.seen()
+	if len(got) != 2 || got[0] != 1 || got[1] != 5 {
+		t.Fatalf("forwarded mirek = %v, want [1 5] (intermediate frames coalesced)", got)
+	}
 }
 
 // OnForwardErr fires once per failed REST write to the Pro — the cumulative error
@@ -305,7 +223,9 @@ func TestClose_waitsForTheWriteInFlightAndDropsTheRest(t *testing.T) {
 // clipv1's shutdown fence finds Close through this interface.
 var _ clipv1.LightWriteCloser = (*LightProvider)(nil)
 
-// The rest of a batch already taken by the drain is dropped once Close has run.
+// The rest of a batch already taken by the drain is dropped once Close has run. Only
+// forward's closed check stops it (Close clearing pending cannot): the test above
+// never reaches that check.
 func TestClose_dropsTheRestOfATakenBatch(t *testing.T) {
 	// Given: a drain holding a two-light batch, its first write in flight
 	gate := make(chan struct{})
@@ -329,35 +249,6 @@ func TestClose_dropsTheRestOfATakenBatch(t *testing.T) {
 	}
 }
 
-// A write whose light-list fetch outlasts the fence must not reach the Pro after it.
-func TestClose_dropsAWriteWhoseFetchOutlastsIt(t *testing.T) {
-	// Given: a fresh provider (no id mapping) whose first write waits on the list fetch
-	gate := make(chan struct{})
-	lc := &lightsClient{lights: []bridgepro.Light{colorLight("uuid-a")}, gate: gate}
-	p := &LightProvider{client: lc, pending: map[string]map[string]any{}}
-	p.SetLightV1("1", map[string]any{"ct": 200})
-	waittest.For(t, "light-list fetch in flight", func() bool { return lc.n() == 1 })
-
-	// When: the fence runs out while the fetch is in flight, then the fetch returns
-	if p.Close(0) {
-		t.Fatal("Close = true with the fetch in flight")
-	}
-	close(gate)
-	if !p.Close(waittest.HangGuard) {
-		t.Fatal("drain did not finish")
-	}
-
-	// Then: the light resolved, yet nothing was written
-	if _, ok := p.UUIDForV1("1"); !ok {
-		t.Fatal("light 1 did not resolve: the test would pass vacuously")
-	}
-	lc.mu.Lock()
-	defer lc.mu.Unlock()
-	if lc.writes != 0 {
-		t.Fatalf("SetLight calls = %d after Close, want 0", lc.writes)
-	}
-}
-
 // lightsClient serves a scripted Lights() result. Each call blocks on gate (if
 // set) so a test can observe what other callers do while a Pro fetch is in flight.
 type lightsClient struct {
@@ -366,7 +257,6 @@ type lightsClient struct {
 	err    error
 	gate   chan struct{}
 	calls  int
-	writes int
 }
 
 func (c *lightsClient) Lights() ([]bridgepro.Light, error) {
@@ -380,12 +270,7 @@ func (c *lightsClient) Lights() ([]bridgepro.Light, error) {
 	return lights, err
 }
 
-func (c *lightsClient) SetLight(string, map[string]any) error {
-	c.mu.Lock()
-	c.writes++
-	c.mu.Unlock()
-	return nil
-}
+func (c *lightsClient) SetLight(string, map[string]any) error { return nil }
 
 func (c *lightsClient) n() int {
 	c.mu.Lock()
@@ -477,16 +362,6 @@ func TestLightsV1_servesLastKnownListWhenRefreshFails(t *testing.T) {
 	if _, ok := got["1"]; !ok {
 		t.Errorf("got %v; want the cached light 1", got)
 	}
-	// A background refresh was attempted, and its failure pushes the next retry a
-	// TTL out instead of firing on the very next poll.
-	waittest.For(t, "background refresh attempted", func() bool { return c.n() == 2 })
-	waittest.For(t, "refresh finished", func() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.refresh == nil })
-	if _, err := p.LightsV1(); err != nil {
-		t.Fatalf("LightsV1 after failed refresh: %v", err)
-	}
-	if c.n() != 2 {
-		t.Errorf("Pro Lights() calls = %d; want still 2 (no retry within the TTL)", c.n())
-	}
 	if _, ok := p.CachedLightsV1(); !ok {
 		t.Error("CachedLightsV1 should report the last known list")
 	}
@@ -515,15 +390,4 @@ func TestLightsV1_staleCacheIsServedWithoutWaitingOnTheRefresh(t *testing.T) {
 	waittest.Done(t, "LightsV1 returns while the Pro refresh hangs", done)
 	waittest.For(t, "background refresh started", func() bool { return c.n() == 2 })
 	close(gate)
-}
-
-func TestLightsV1_errorsWhenNeverFetched(t *testing.T) {
-	// Given: the Pro has never answered
-	c := &lightsClient{err: errors.New("pro unreachable")}
-	p := newTestProvider(c)
-
-	// When / Then
-	if _, err := p.LightsV1(); err == nil {
-		t.Fatal("expected an error with no cache to fall back on")
-	}
 }

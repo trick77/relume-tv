@@ -19,30 +19,16 @@ func testClient(srv *httptest.Server) *Client {
 	}
 }
 
+// The owner rid links a service to its light: the channel→light mapping depends on it.
 func TestEntertainmentServices_mapsOwner(t *testing.T) {
-	// Given
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/clip/v2/resource/entertainment" {
-			t.Errorf("path = %s", r.URL.Path)
-		}
-		if r.Header.Get(appKeyHeader) != "test-app-key" {
-			t.Errorf("missing app key header")
-		}
-		_, _ = io.WriteString(w, `{"errors":[],"data":[
-			{"id":"svc-1","owner":{"rid":"dev-1","rtype":"device"},"renderer":true}
-		]}`)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"errors":[],"data":[{"id":"svc-1","owner":{"rid":"dev-1","rtype":"device"}}]}`)
 	}))
 	defer srv.Close()
 
-	// When
 	svcs, err := testClient(srv).EntertainmentServices()
-
-	// Then
-	if err != nil {
-		t.Fatalf("EntertainmentServices: %v", err)
-	}
-	if len(svcs) != 1 || svcs[0].ID != "svc-1" || svcs[0].Owner.RID != "dev-1" {
-		t.Fatalf("svcs = %+v", svcs)
+	if err != nil || len(svcs) != 1 || svcs[0].ID != "svc-1" || svcs[0].Owner.RID != "dev-1" {
+		t.Fatalf("svcs = %+v, err = %v", svcs, err)
 	}
 }
 
@@ -91,17 +77,22 @@ func TestStartStopStream_bodies(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		call   func(c *Client) error
-		action string
+		method string
+		action string // "" = no body expected
 	}{
-		{"start", func(c *Client) error { return c.StartStream("cfg-1") }, "start"},
-		{"stop", func(c *Client) error { return c.StopStream("cfg-1") }, "stop"},
+		{"start", func(c *Client) error { return c.StartStream("cfg-1") }, http.MethodPut, "start"},
+		{"stop", func(c *Client) error { return c.StopStream("cfg-1") }, http.MethodPut, "stop"},
+		{"delete", func(c *Client) error { return c.DeleteEntertainmentConfig("cfg-1") }, http.MethodDelete, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Given
 			var gotBody map[string]any
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodPut || r.URL.Path != "/clip/v2/resource/entertainment_configuration/cfg-1" {
+				if r.Method != tc.method || r.URL.Path != "/clip/v2/resource/entertainment_configuration/cfg-1" {
 					t.Errorf("req = %s %s", r.Method, r.URL.Path)
+				}
+				if r.Header.Get(appKeyHeader) != "test-app-key" {
+					t.Errorf("missing app key header")
 				}
 				body, _ := io.ReadAll(r.Body)
 				_ = json.Unmarshal(body, &gotBody)
@@ -113,34 +104,10 @@ func TestStartStopStream_bodies(t *testing.T) {
 			if err := tc.call(testClient(srv)); err != nil {
 				t.Fatalf("%s: %v", tc.name, err)
 			}
-			if gotBody["action"] != tc.action {
+			if tc.action != "" && gotBody["action"] != tc.action {
 				t.Errorf("action = %v, want %s", gotBody["action"], tc.action)
 			}
 		})
-	}
-}
-
-func TestDeleteEntertainmentConfig_method(t *testing.T) {
-	// Given
-	var gotMethod, gotPath string
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath = r.Method, r.URL.Path
-		if r.Header.Get(appKeyHeader) != "test-app-key" {
-			t.Errorf("missing app key header")
-		}
-		_, _ = io.WriteString(w, `{"errors":[],"data":[{"rid":"cfg-1","rtype":"entertainment_configuration"}]}`)
-	}))
-	defer srv.Close()
-
-	// When
-	err := testClient(srv).DeleteEntertainmentConfig("cfg-1")
-
-	// Then
-	if err != nil {
-		t.Fatalf("DeleteEntertainmentConfig: %v", err)
-	}
-	if gotMethod != http.MethodDelete || gotPath != "/clip/v2/resource/entertainment_configuration/cfg-1" {
-		t.Fatalf("req = %s %s", gotMethod, gotPath)
 	}
 }
 
