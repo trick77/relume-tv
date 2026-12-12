@@ -8,35 +8,21 @@ import (
 	"github.com/trick77/relume-tv/internal/config"
 )
 
-func newUIServer() *Server {
+func TestUIStatus_RestByDefaultThenEntertainmentStreamUp(t *testing.T) {
 	cfg := &config.Config{APIUsers: map[string]*config.APIUser{}}
-	return New(cfg, "127.0.0.1", 80, slog.New(slog.NewTextHandler(io.Discard, nil)))
-}
-
-func TestUIStatus_RestByDefault(t *testing.T) {
-	s := newUIServer()
-	mode, dtlsUp, fallback := s.UIStatus()
-	if mode != "rest" || dtlsUp || fallback {
-		t.Fatalf("got mode=%q dtlsUp=%v fallback=%v", mode, dtlsUp, fallback)
+	s := New(cfg, "127.0.0.1", 80, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if mode, dtlsUp, fallback := s.UIStatus(); mode != "rest" || dtlsUp || fallback {
+		t.Fatalf("default: mode=%q dtlsUp=%v fallback=%v", mode, dtlsUp, fallback)
 	}
-}
+	_, lightsOK := s.LightsV1Snapshot()
+	_, uuidOK := s.UUIDForV1("1")
+	if lightsOK || uuidOK {
+		t.Fatal("light lookups ok before a Pro is wired")
+	}
 
-func TestUIStatus_EntertainmentStreamUp(t *testing.T) {
-	s := newUIServer()
 	s.EntertainmentMode = true
 	s.MarkDTLSStreamUp()
-	mode, dtlsUp, fallback := s.UIStatus()
-	if mode != "entertainment" || !dtlsUp || fallback {
-		t.Fatalf("got mode=%q dtlsUp=%v fallback=%v", mode, dtlsUp, fallback)
-	}
-}
-
-func TestLightsV1Snapshot_FalseWithoutProvider(t *testing.T) {
-	s := newUIServer()
-	if _, ok := s.LightsV1Snapshot(); ok {
-		t.Fatal("expected ok=false with no provider")
-	}
-	if _, ok := s.UUIDForV1("1"); ok {
-		t.Fatal("expected ok=false with no provider")
+	if mode, dtlsUp, fallback := s.UIStatus(); mode != "entertainment" || !dtlsUp || fallback {
+		t.Fatalf("stream up: mode=%q dtlsUp=%v fallback=%v", mode, dtlsUp, fallback)
 	}
 }
