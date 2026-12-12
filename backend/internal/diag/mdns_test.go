@@ -7,30 +7,23 @@ import (
 	"github.com/trick77/ship/kit/waittest"
 )
 
-func TestShouldLogMDNS_keepsDefaultHueOnly(t *testing.T) {
-	// Given
-	o := NewMDNSObserver("192.0.2.10", nil)
-
-	// Then
-	if !o.shouldLogMDNS(net.ParseIP("192.0.2.20"), []string{"_hue._tcp.local"}) {
-		t.Fatal("expected hue query to be logged")
-	}
-	if o.shouldLogMDNS(net.ParseIP("192.0.2.20"), []string{"_googlecast._tcp.local"}) {
-		t.Fatal("expected non-hue query to be ignored by default")
-	}
-}
-
-func TestShouldLogMDNS_logsAllQuestionsFromTVIP(t *testing.T) {
-	// Given
+func TestShouldLogMDNS(t *testing.T) {
+	// Given: Hue queries are logged from anyone, everything else only from the TV
 	o := NewMDNSObserver("192.0.2.10", nil)
 	o.DebugTVIP = "192.0.2.30"
-
-	// Then
-	if !o.shouldLogMDNS(net.ParseIP("192.0.2.30"), []string{"_googlecast._tcp.local"}) {
-		t.Fatal("expected all questions from the configured TV IP to be logged")
+	cases := []struct {
+		src, name string
+		want      bool
+	}{
+		{"192.0.2.20", "_hue._tcp.local", true},
+		{"192.0.2.20", "_googlecast._tcp.local", false},
+		{"192.0.2.30", "_googlecast._tcp.local", true},
 	}
-	if o.shouldLogMDNS(net.ParseIP("192.0.2.31"), []string{"_googlecast._tcp.local"}) {
-		t.Fatal("expected non-hue query from another host to be ignored")
+	for _, c := range cases {
+		// When / Then
+		if got := o.shouldLogMDNS(net.ParseIP(c.src), []string{c.name}); got != c.want {
+			t.Errorf("shouldLogMDNS(%s, %s) = %v, want %v", c.src, c.name, got, c.want)
+		}
 	}
 }
 

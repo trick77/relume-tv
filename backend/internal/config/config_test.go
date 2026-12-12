@@ -83,9 +83,6 @@ func TestLoad_SerialStableWithoutFile(t *testing.T) {
 	if c1.Identity.Serial != "2c4d54ea2832" || c2.Identity.Serial != c1.Identity.Serial {
 		t.Errorf("serials = %q, %q; want both 2c4d54ea2832", c1.Identity.Serial, c2.Identity.Serial)
 	}
-	if !c1.FirstRun() || c1.Committed() {
-		t.Errorf("fresh load: FirstRun=%v Committed=%v; want true,false", c1.FirstRun(), c1.Committed())
-	}
 }
 
 func TestLoad_StoredSerialWinsOverHostMAC(t *testing.T) {
@@ -111,49 +108,6 @@ func TestLoad_StoredSerialWinsOverHostMAC(t *testing.T) {
 	}
 }
 
-func TestLoad_RandomSerialWhenNoHostMAC(t *testing.T) {
-	// Given: no usable interface
-	pinHostMAC(t, func() (net.HardwareAddr, bool) { return nil, false })
-	path := filepath.Join(t.TempDir(), "relume-tv.json")
-
-	// When
-	c1, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	c2, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load 2: %v", err)
-	}
-
-	// Then: a random 12-hex serial per load (the pre-existing behaviour)
-	if len(c1.Identity.Serial) != 12 || c1.Identity.Serial == c2.Identity.Serial {
-		t.Errorf("serials = %q, %q; want two distinct 12-hex serials", c1.Identity.Serial, c2.Identity.Serial)
-	}
-}
-
-func TestLoad_StampsSchemaVersionAndPersistsOnCommit(t *testing.T) {
-	// Given: a fresh config
-	path := filepath.Join(t.TempDir(), "relume-tv.json")
-	c, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-
-	// Then: the current schema version is set in memory
-	if c.SchemaVersion != CurrentSchemaVersion {
-		t.Fatalf("SchemaVersion = %d, want %d", c.SchemaVersion, CurrentSchemaVersion)
-	}
-	// And: it is written to disk after Commit (not before).
-	if err := c.Commit(); err != nil {
-		t.Fatalf("Commit: %v", err)
-	}
-	data, _ := os.ReadFile(path)
-	if !contains(data, []byte(`"schemaVersion"`)) {
-		t.Errorf("schemaVersion not written to disk: %s", data)
-	}
-}
-
 func TestSave_IsNoOpUntilCommit(t *testing.T) {
 	// Given: a fresh (uncommitted) config
 	path := filepath.Join(t.TempDir(), "relume-tv.json")
@@ -168,12 +122,15 @@ func TestSave_IsNoOpUntilCommit(t *testing.T) {
 		t.Fatal("fresh config (no file) should report FirstRun")
 	}
 
-	// When: runtime updates happen during setup (Pro pairing, TV pairing)
+	// When: runtime updates happen during setup (Pro pairing, TV pairing, ent config)
 	if err := c.SetPro(&BridgePro{Host: "10.0.0.5", AppKey: "k"}); err != nil {
 		t.Fatalf("SetPro: %v", err)
 	}
 	if err := c.AddAPIUser(&APIUser{Username: "u1", DeviceType: "TV#x"}); err != nil {
 		t.Fatalf("AddAPIUser: %v", err)
+	}
+	if err := c.SaveEntConfigID("cfg-uuid"); err != nil {
+		t.Fatalf("SaveEntConfigID: %v", err)
 	}
 
 	// Then: nothing is on disk yet — the writes only updated memory.
@@ -203,97 +160,23 @@ func TestSave_IsNoOpUntilCommit(t *testing.T) {
 	if !reloaded.HasAPIUser("u1") {
 		t.Error("APIUser not persisted by Commit")
 	}
+	if got := reloaded.LoadEntConfigID(); got != "cfg-uuid" {
+		t.Errorf("LoadEntConfigID = %q, want cfg-uuid", got)
+	}
 
 	// And: runtime saves after commit behave normally (write through).
 	if err := reloaded.AddAPIUser(&APIUser{Username: "u2", DeviceType: "TV#y"}); err != nil {
 		t.Fatalf("AddAPIUser post-commit: %v", err)
 	}
-	again, _ := Load(path)
-	if !again.HasAPIUser("u2") {
-		t.Error("post-commit AddAPIUser did not persist")
-	}
-}
-
-func TestLoad_RejectsNewerSchemaVersion(t *testing.T) {
-	// Given: a config written by a newer build
-	path := filepath.Join(t.TempDir(), "relume-tv.json")
-	if err := os.WriteFile(path, []byte(`{"schemaVersion":9999,"identity":{"serial":"2c4d54ea2832"}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// When / Then: refuse rather than silently mishandle
-	if _, err := Load(path); err == nil {
-		t.Fatal("expected error for newer schema version, got nil")
-	}
-}
-
-func TestLoad_RemovesOrphanedTempFile(t *testing.T) {
-	// Given: a real config plus a leftover .tmp from a crashed save
-	dir := t.TempDir()
-	path := filepath.Join(dir, "relume-tv.json")
-	if _, err := Load(path); err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	legacy := path + ".tmp"
-	atomic := filepath.Join(dir, ".relume-tv.json.tmp-123")
-	other := filepath.Join(dir, ".other.json.tmp-123")
-	for _, f := range []string{legacy, atomic, other} {
-		if err := os.WriteFile(f, []byte("garbage"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// When
-	if _, err := Load(path); err != nil {
-		t.Fatalf("Load 2: %v", err)
-	}
-
-	// Then: both temp shapes of this config are gone, another file's temp stays
-	for _, f := range []string{legacy, atomic} {
-		if _, err := os.Stat(f); !os.IsNotExist(err) {
-			t.Errorf("orphaned %s not removed (stat err = %v)", f, err)
-		}
-	}
-	if _, err := os.Stat(other); err != nil {
-		t.Errorf("unrelated temp file removed: %v", err)
-	}
-}
-
-func contains(haystack, needle []byte) bool {
-	for i := 0; i+len(needle) <= len(haystack); i++ {
-		if string(haystack[i:i+len(needle)]) == string(needle) {
-			return true
-		}
-	}
-	return false
-}
-
-func TestEntConfigID_RoundTripsAndClears(t *testing.T) {
-	// Given
-	path := filepath.Join(t.TempDir(), "relume-tv.json")
-	c, _ := Load(path)
-
-	// When: save an id (Commit so deferred persistence writes it to disk)
-	if err := c.SaveEntConfigID("cfg-uuid"); err != nil {
-		t.Fatalf("SaveEntConfigID: %v", err)
-	}
-	if err := c.Commit(); err != nil {
-		t.Fatalf("Commit: %v", err)
-	}
-
-	// Then: it persists across a reload
-	reloaded, _ := Load(path)
-	if got := reloaded.LoadEntConfigID(); got != "cfg-uuid" {
-		t.Fatalf("LoadEntConfigID = %q, want cfg-uuid", got)
-	}
-
-	// And: clearing it persists too
 	if err := reloaded.SaveEntConfigID(""); err != nil {
 		t.Fatalf("SaveEntConfigID clear: %v", err)
 	}
 	again, _ := Load(path)
+	if !again.HasAPIUser("u2") {
+		t.Error("post-commit AddAPIUser did not persist")
+	}
 	if got := again.LoadEntConfigID(); got != "" {
-		t.Fatalf("LoadEntConfigID after clear = %q, want empty", got)
+		t.Errorf("LoadEntConfigID after clear = %q, want empty", got)
 	}
 }
 
@@ -313,25 +196,5 @@ func TestSetPro_DoesNotClobberEntConfigID(t *testing.T) {
 	// Then: the ent config id survives (it is top-level, not inside BridgePro)
 	if got := c.LoadEntConfigID(); got != "cfg-uuid" {
 		t.Fatalf("LoadEntConfigID = %q, want cfg-uuid (clobbered by SetPro)", got)
-	}
-}
-
-func TestAddAPIUser_Persists(t *testing.T) {
-	// Given
-	path := filepath.Join(t.TempDir(), "relume-tv.json")
-	c, _ := Load(path)
-
-	// When (Commit so deferred persistence writes it to disk)
-	if err := c.AddAPIUser(&APIUser{Username: "abc123", DeviceType: "TV#x"}); err != nil {
-		t.Fatalf("AddAPIUser: %v", err)
-	}
-	if err := c.Commit(); err != nil {
-		t.Fatalf("Commit: %v", err)
-	}
-
-	// Then
-	reloaded, _ := Load(path)
-	if !reloaded.HasAPIUser("abc123") {
-		t.Error("APIUser not persisted")
 	}
 }

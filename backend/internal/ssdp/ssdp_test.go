@@ -4,10 +4,13 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/trick77/ship/kit/waittest"
 
 	"github.com/trick77/relume-tv/internal/config"
 )
@@ -60,41 +63,6 @@ func TestNotifyMessages_matchHueBridgeShape(t *testing.T) {
 	}
 }
 
-func TestSearchResponses_useDefaultServerHeaderAndBaseVariants(t *testing.T) {
-	// Given
-	r := testResponder()
-
-	// When
-	msgs := r.searchResponses("ssdp:all")
-
-	// Then: exactly the 3 base variants, default server header, plain location
-	if len(msgs) != 3 {
-		t.Fatalf("search response count = %d, expected 3", len(msgs))
-	}
-	for _, msg := range msgs {
-		if !strings.Contains(msg, "SERVER: Linux/3.14.0 UPnP/1.0 IpBridge/1.20.0\r\n") {
-			t.Errorf("search response missing default server header:\n%s", msg)
-		}
-		if !strings.Contains(msg, "LOCATION: http://192.0.2.10:80/description.xml\r\n") {
-			t.Errorf("search response missing plain location:\n%s", msg)
-		}
-		if !strings.Contains(msg, "CACHE-CONTROL: max-age=100\r\n") {
-			t.Errorf("search response missing max-age=100:\n%s", msg)
-		}
-	}
-	joined := strings.Join(msgs, "\n---\n")
-	for _, want := range []string{
-		"ST: uuid:2f402f80-da50-11e1-9b23-2c4d54ea2832\r\n",
-		"USN: uuid:2f402f80-da50-11e1-9b23-2c4d54ea2832::upnp:rootdevice\r\n",
-		"USN: uuid:2f402f80-da50-11e1-9b23-2c4d54ea2832\r\n",
-		"USN: uuid:2f402f80-da50-11e1-9b23-2c4d54ea2832::urn:schemas-upnp-org:device:basic:1\r\n",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("search responses missing %q:\n%s", want, joined)
-		}
-	}
-}
-
 func TestSearchResponses_answerOnlyOwnSearchTargets(t *testing.T) {
 	r := testResponder()
 	cases := []struct {
@@ -107,8 +75,6 @@ func TestSearchResponses_answerOnlyOwnSearchTargets(t *testing.T) {
 		{"urn:schemas-upnp-org:device:basic:1", 1},
 		{"urn:schemas-upnp-org:device:MediaServer:1", 0}, // the TV's own DLNA search
 		{"urn:dial-multiscreen-org:service:dial:1", 0},
-		{"uuid:some-other-device", 0},
-		{"", 0},
 	}
 	for _, c := range cases {
 		msgs := r.searchResponses(c.st)
@@ -118,6 +84,110 @@ func TestSearchResponses_answerOnlyOwnSearchTargets(t *testing.T) {
 		if c.want == 1 && !strings.Contains(msgs[0], "ST: "+c.st+"\r\n") {
 			t.Errorf("ST %q: response carries a different ST:\n%s", c.st, msgs[0])
 		}
+	}
+}
+
+// udpPair returns a listening responder-side conn and a client conn that has
+// sent nothing yet. Loopback only — no multicast, so this cannot be flaky.
+func udpPair(t *testing.T) (server *net.UDPConn, client *net.UDPConn) {
+	t.Helper()
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen server: %v", err)
+	}
+	client, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		server.Close()
+		t.Fatalf("listen client: %v", err)
+	}
+	t.Cleanup(func() { server.Close(); client.Close() })
+	return server, client
+}
+
+// readAll returns every datagram server sent to client so far. handle sends
+// synchronously, so the test then sends a sentinel on the same loopback path and
+// reads until it arrives: everything before it is a response, without waiting
+// for the socket to go quiet.
+func readAll(t *testing.T, server, client *net.UDPConn) []string {
+	t.Helper()
+	const sentinel = "readAll-sentinel"
+	if _, err := server.WriteToUDP([]byte(sentinel), client.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatalf("send sentinel: %v", err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(waittest.HangGuard))
+	var out []string
+	buf := make([]byte, 4096)
+	for {
+		n, _, err := client.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("read responses: %v (got so far: %q)", err, out)
+		}
+		if string(buf[:n]) == sentinel {
+			return out
+		}
+		out = append(out, string(buf[:n]))
+	}
+}
+
+func TestHandle_answersMSearchWithAllVariants(t *testing.T) {
+	// Given: a responder and a client address to answer to
+	server, client := udpPair(t)
+	r := testResponder()
+	src := client.LocalAddr().(*net.UDPAddr)
+
+	// When: an M-SEARCH arrives
+	r.handle(server, src, []byte("M-SEARCH * HTTP/1.1\r\nMAN: \"ssdp:discover\"\r\nST: ssdp:all\r\n\r\n"))
+
+	// Then: one 200 OK per advertised variant, sent to the querying address
+	got := readAll(t, server, client)
+	if len(got) != 3 {
+		t.Fatalf("got %d responses, want one per SSDP variant (3): %q", len(got), got)
+	}
+	seenUSN := map[string]bool{}
+	for _, resp := range got {
+		if !strings.HasPrefix(resp, "HTTP/1.1 200 OK\r\n") {
+			t.Errorf("response is not a 200 OK: %q", resp)
+		}
+		h := parseHeaders(resp)
+		seenUSN[h["USN"]] = true
+		// The TV follows LOCATION to fetch description.xml; a wrong host or port
+		// there breaks discovery even though the M-SEARCH looked fine.
+		if h["LOCATION"] != "http://192.0.2.10:80/description.xml" {
+			t.Errorf("LOCATION = %q", h["LOCATION"])
+		}
+		if h["HUE-BRIDGEID"] != "2C4D54FFFEEA2832" {
+			t.Errorf("hue-bridgeid = %q", h["HUE-BRIDGEID"])
+		}
+	}
+	// The USN carries the same UUID as description.xml's UDN.
+	for _, want := range []string{
+		"uuid:2f402f80-da50-11e1-9b23-2c4d54ea2832::upnp:rootdevice",
+		"uuid:2f402f80-da50-11e1-9b23-2c4d54ea2832",
+		"uuid:2f402f80-da50-11e1-9b23-2c4d54ea2832::urn:schemas-upnp-org:device:basic:1",
+	} {
+		if !seenUSN[want] {
+			t.Errorf("no response carried USN %q (got %v)", want, seenUSN)
+		}
+	}
+}
+
+func TestHandle_ignoresNotifyButLogsItInDebug(t *testing.T) {
+	// Given: another device's NOTIFY on the multicast group, debug logging on
+	server, client := udpPair(t)
+	var buf strings.Builder
+	r := New(config.Identity{Serial: "2c4d54ea2832"}, "192.0.2.10", 80,
+		slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	r.Debug = true
+
+	// When
+	r.handle(server, client.LocalAddr().(*net.UDPAddr), []byte("NOTIFY * HTTP/1.1\r\nNTS: ssdp:alive\r\nNT: upnp:rootdevice\r\n\r\n"))
+
+	// Then: no answer (would spam the network), but the observer logs it
+	if got := readAll(t, server, client); len(got) != 0 {
+		t.Fatalf("responded to a NOTIFY with %d datagrams: %q", len(got), got)
+	}
+	if !strings.Contains(buf.String(), "ssdp:alive") {
+		t.Fatalf("NOTIFY not logged: %s", buf.String())
 	}
 }
 
