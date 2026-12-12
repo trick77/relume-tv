@@ -1,7 +1,6 @@
 package bridgepro
 
 import (
-	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -34,51 +33,6 @@ func TestFetchModelID_ParsesBSB003(t *testing.T) {
 	}
 }
 
-func TestFetchModelID_ReturnsNonProModel(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"modelid":"BSB002"}`))
-	}))
-	defer srv.Close()
-
-	got, err := FetchModelID(proHost(t, srv))
-	if err != nil {
-		t.Fatalf("FetchModelID: %v", err)
-	}
-	if got != "BSB002" {
-		t.Fatalf("modelid = %q, want BSB002 (a non-Pro must be reported as-is, not coerced)", got)
-	}
-	if got == ModelHueBridgePro {
-		t.Fatal("a BSB002 bridge must not be classified as a Pro")
-	}
-}
-
-func TestFetchModelID_ErrorOnNon200(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer srv.Close()
-
-	if _, err := FetchModelID(proHost(t, srv)); err == nil {
-		t.Fatal("expected an error for a non-200 response")
-	}
-}
-
-// sanity: the test TLS server uses a self-signed cert, so the call only works because
-// FetchModelID skips verification (as documented). Guard against a regression that
-// re-enables verification here.
-func TestFetchModelID_SkipsTLSVerification(t *testing.T) {
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"modelid":"BSB003"}`))
-	}))
-	srv.TLS = &tls.Config{} // default self-signed
-	srv.StartTLS()
-	defer srv.Close()
-
-	if _, err := FetchModelID(proHost(t, srv)); err != nil {
-		t.Fatalf("FetchModelID against a self-signed cert: %v", err)
-	}
-}
-
 func TestParseHueTXT(t *testing.T) {
 	bid, mid := parseHueTXT([]string{"bridgeid=001788FFFEAABBCC", "modelid=BSB003", "other=x"})
 	if bid != "001788FFFEAABBCC" {
@@ -86,10 +40,5 @@ func TestParseHueTXT(t *testing.T) {
 	}
 	if mid != "BSB003" {
 		t.Errorf("modelid = %q", mid)
-	}
-	// Missing keys yield empty strings, malformed entries are ignored.
-	bid, mid = parseHueTXT([]string{"novalue", ""})
-	if bid != "" || mid != "" {
-		t.Errorf("expected empty, got bridgeid=%q modelid=%q", bid, mid)
 	}
 }

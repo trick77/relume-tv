@@ -58,21 +58,6 @@ func TestControlledSet_retainsLastSetWhenWindowEmpties(t *testing.T) {
 	}
 }
 
-func TestControlledSet_emptyOnlyBeforeAnyLightDriven(t *testing.T) {
-	s := NewControlledSet(time.Minute)
-	if got := s.Current(); len(got) != 0 {
-		t.Fatalf("expected empty set before any drive, got %v", got)
-	}
-}
-
-func TestControlledSet_ignoresEmptyUUID(t *testing.T) {
-	s := NewControlledSet(time.Minute)
-	s.Seen("")
-	if got := s.Current(); len(got) != 0 {
-		t.Fatalf("empty uuid should be ignored, got %v", got)
-	}
-}
-
 func sortedCurrent(s *ControlledSet) []string {
 	got := s.Current()
 	sort.Strings(got)

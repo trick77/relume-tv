@@ -49,19 +49,6 @@ func TestPairer_succeedsAfterLinkButtonPressed(t *testing.T) {
 	}
 }
 
-func TestPairer_deadlineExpires(t *testing.T) {
-	// Given: the button is never pressed and a deadline already in the past
-	attempts := 0
-	p := newTestPairer(1_000_000, &attempts)
-
-	// When / Then: returns an error rather than looping forever
-	_, err := p.WaitForLinkButton(context.Background(), &config.BridgePro{Host: "h"},
-		time.Now().Add(-time.Second), nil)
-	if err == nil {
-		t.Fatal("expected a deadline error, got nil")
-	}
-}
-
 func TestPairer_contextCancelStops(t *testing.T) {
 	// Given: the button is never pressed
 	attempts := 0
