@@ -45,6 +45,20 @@ func TestPair_returnsAppKeyAndClientKey(t *testing.T) {
 	}
 }
 
+// A reply that is neither success nor error must fail pairing, not store empty keys.
+func TestPair_unusableResponseIsAnError(t *testing.T) {
+	for _, body := range []string{`not json`, `[]`, `[{}]`} {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		res, err := Pair(HTTPClientFor(&config.BridgePro{SkipTLSVerify: true}), proHost(t, srv), "relume-tv#host")
+		srv.Close()
+		if err == nil || res != nil {
+			t.Errorf("body %q: res=%+v err=%v, want an error", body, res, err)
+		}
+	}
+}
+
 func TestPair_linkButtonNotPressed(t *testing.T) {
 	// Given: the canonical Hue "link button not pressed" rejection
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

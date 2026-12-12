@@ -189,6 +189,17 @@ func TestHandle_ignoresNotifyButLogsItInDebug(t *testing.T) {
 	if !strings.Contains(buf.String(), "ssdp:alive") {
 		t.Fatalf("NOTIFY not logged: %s", buf.String())
 	}
+
+	// And: a foreign ST is ignored, an answered search logs each response
+	src := client.LocalAddr().(*net.UDPAddr)
+	r.handle(server, src, []byte("M-SEARCH * HTTP/1.1\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n"))
+	r.handle(server, src, []byte("M-SEARCH * HTTP/1.1\r\nST: ssdp:all\r\n\r\n"))
+	if got := readAll(t, server, client); len(got) != 3 {
+		t.Fatalf("got %d responses, want 3 for ssdp:all only", len(got))
+	}
+	if out := buf.String(); !strings.Contains(out, "foreign ST") || !strings.Contains(out, "search-response") {
+		t.Fatalf("debug log missing ignore/tx lines: %s", out)
+	}
 }
 
 func TestRunBurst_sendsImmediatelyAndOnIntervalUntilDuration(t *testing.T) {
