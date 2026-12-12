@@ -124,49 +124,6 @@ func waitDTLSReady(t *testing.T, runErr <-chan error, try func(context.Context) 
 	})
 }
 
-// TestReceiver_slowSinkDropsFramesWithoutBlocking verifies the bounded queue (L2):
-// a slow OnFrame must not stall the reader — excess frames are dropped, not blocked,
-// so the reader keeps draining the socket. With a sink gated shut, far fewer frames
-// are delivered than were sent, and the reader still completes.
-func TestReceiver_slowSinkDropsFramesWithoutBlocking(t *testing.T) {
-	gate := make(chan struct{})
-	var delivered int32
-	r := &Receiver{
-		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		OnFrame: func(_ string, _ *huestream.Frame) {
-			<-gate // sink is blocked until released
-			atomic.AddInt32(&delivered, 1)
-		},
-	}
-
-	client, server := net.Pipe()
-	handleDone := make(chan struct{})
-	go func() {
-		r.handle(context.Background(), server)
-		close(handleDone)
-	}()
-
-	const sent = 40
-	frame := v1FrameLightsSixEleven()
-	for i := 0; i < sent; i++ {
-		if _, err := client.Write(frame); err != nil {
-			t.Fatalf("write %d: %v", i, err)
-		}
-	}
-	client.Close() // reader sees EOF, closes the queue
-
-	close(gate) // release the sink; forwarder drains whatever is still queued
-	waittest.Done(t, "handle returned", handleDone)
-
-	got := atomic.LoadInt32(&delivered)
-	if got >= sent {
-		t.Fatalf("delivered %d of %d — expected the slow sink to drop frames", got, sent)
-	}
-	if got == 0 {
-		t.Fatalf("delivered 0 frames — the queue should still pass some through")
-	}
-}
-
 // eventLog records OnStreamStart/OnStreamStop calls in order.
 type eventLog struct {
 	mu     sync.Mutex
@@ -254,6 +211,39 @@ func TestReceiver_newSessionStopsThePreviousOneBeforeStarting(t *testing.T) {
 	clientB.Close()
 	events.wait(t, "stop "+serverB.RemoteAddr().String())
 	waittest.Done(t, "second session handle returned", doneB)
+}
+
+// A blocked sink must not stall the DTLS reader: frames are dropped, some still pass.
+func TestReceiver_slowSinkDropsFramesWithoutBlocking(t *testing.T) {
+	gate := make(chan struct{})
+	var delivered atomic.Int32
+	r := &Receiver{
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		OnFrame: func(_ string, _ *huestream.Frame) {
+			<-gate
+			delivered.Add(1)
+		},
+	}
+	client, server := net.Pipe()
+	handleDone := make(chan struct{})
+	go func() {
+		r.handle(context.Background(), server)
+		close(handleDone)
+	}()
+
+	const sent = 40
+	for i := 0; i < sent; i++ {
+		if _, err := client.Write(v1FrameLightsSixEleven()); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	client.Close()
+	close(gate)
+	waittest.Done(t, "handle returned", handleDone)
+
+	if got := delivered.Load(); got == 0 || got >= sent {
+		t.Fatalf("delivered %d of %d, want some but not all", got, sent)
+	}
 }
 
 // v1FrameLightsSixEleven builds a minimal HueStream v1 RGB frame for lights 6/11.
