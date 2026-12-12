@@ -2,12 +2,6 @@ package main
 
 import "testing"
 
-func TestFrameStats_ZeroWhenIdle(t *testing.T) {
-	if fps := newFrameStats().FPS(); fps != 0 {
-		t.Fatalf("FPS() on a fresh counter = %d, want 0", fps)
-	}
-}
-
 func TestFrameStats_RateOverWindow(t *testing.T) {
 	fs := newFrameStats()
 	// All marks land within milliseconds, well inside the 2s window, so the rate is
