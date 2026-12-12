@@ -80,6 +80,20 @@ func TestReadName_followsACompressionPointer(t *testing.T) {
 }
 
 // loggedNames extracts the "name" field of every captured record.
+// Untrusted multicast input: truncated packets yield no names instead of panicking.
+func TestDNSQuestionNames_truncatedInputYieldsNothing(t *testing.T) {
+	for name, msg := range map[string][]byte{
+		"short header":      {0x00, 0x01},
+		"truncated label":   append(dnsHeader(1), 0x05, 'h', 'u'),
+		"truncated pointer": append(dnsHeader(1), 0xC0),
+		"unterminated name": append(dnsHeader(1), 0x03, 'h', 'u', 'e'),
+	} {
+		if got := dnsQuestionNames(msg); len(got) != 0 {
+			t.Errorf("%s: got %v, want none", name, got)
+		}
+	}
+}
+
 func loggedNames(t *testing.T, buf *bytes.Buffer) []string {
 	t.Helper()
 	var out []string
