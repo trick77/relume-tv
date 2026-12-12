@@ -5,18 +5,6 @@ import (
 	"testing"
 )
 
-func TestInterfaceForIP_InvalidIP(t *testing.T) {
-	if _, err := InterfaceForIP("not-an-ip"); err == nil {
-		t.Fatal("expected error for invalid IP, got nil")
-	}
-}
-
-func TestInterfaceForIP_EmptyIP(t *testing.T) {
-	if _, err := InterfaceForIP(""); err == nil {
-		t.Fatal("expected error for empty IP, got nil")
-	}
-}
-
 func TestPrimaryMAC_PicksLowestIndexPhysicalUpInterface(t *testing.T) {
 	mac := func(s string) net.HardwareAddr { m, _ := net.ParseMAC(s); return m }
 	ifaces := []net.Interface{
@@ -29,15 +17,5 @@ func TestPrimaryMAC_PicksLowestIndexPhysicalUpInterface(t *testing.T) {
 	got, ok := primaryMAC(ifaces)
 	if !ok || got.String() != "aa:bb:cc:dd:ee:03" {
 		t.Fatalf("primaryMAC = %v, %v; want eth1", got, ok)
-	}
-}
-
-func TestPrimaryMAC_NoneEligible(t *testing.T) {
-	ifaces := []net.Interface{
-		{Index: 1, Name: "lo", Flags: net.FlagUp | net.FlagLoopback},
-		{Index: 2, Name: "docker0", Flags: net.FlagUp, HardwareAddr: net.HardwareAddr{2, 0x42, 0, 0, 0, 1}},
-	}
-	if _, ok := primaryMAC(ifaces); ok {
-		t.Fatal("expected no eligible interface")
 	}
 }

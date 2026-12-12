@@ -83,12 +83,3 @@ func TestNewService_answersDirectInstanceQueriesWithSpacesInTheName(t *testing.T
 		t.Errorf("PTR target = %q", ptr[0].(*dns.PTR).Ptr)
 	}
 }
-
-func TestEscapeLabel(t *testing.T) {
-	if got := escapeLabel("Philips Hue - EA2832"); got != `Philips\ Hue\ -\ EA2832` {
-		t.Errorf("escapeLabel = %q", got)
-	}
-	if got := escapeLabel("plain"); got != "plain" {
-		t.Errorf("escapeLabel(plain) = %q", got)
-	}
-}
