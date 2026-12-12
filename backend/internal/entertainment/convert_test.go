@@ -27,27 +27,14 @@ func TestToHueV1State_XY(t *testing.T) {
 	if st["bri"] != 254 {
 		t.Errorf("bri = %v, want 254", st["bri"])
 	}
-}
 
-func TestScaleBri_clampsToRange(t *testing.T) {
-	if got := scaleBri(0); got != 1 {
-		t.Errorf("scaleBri(0) = %d, want 1", got)
-	}
-	if got := scaleBri(0xFFFF); got != 254 {
-		t.Errorf("scaleBri(max) = %d, want 254", got)
-	}
-}
-
-func TestToHueV1State_RGB_producesValidXY(t *testing.T) {
-	// Pure red in RGB colorspace
-	c := huestream.Channel{ID: 11, A: 0xFFFF, B: 0x0000, C: 0x0000}
-	st := ToHueV1State(huestream.ColorSpaceRGB, c)
-	xy := st["xy"].([]float64)
+	// RGB colorspace (pure red) is converted to a valid xy + bri.
+	st = ToHueV1State(huestream.ColorSpaceRGB, huestream.Channel{ID: 11, A: 0xFFFF})
+	xy = st["xy"].([]float64)
 	if xy[0] <= 0 || xy[0] > 1 || xy[1] < 0 || xy[1] > 1 {
-		t.Fatalf("xy out of range: %v", xy)
+		t.Fatalf("rgb xy out of range: %v", xy)
 	}
-	bri, _ := st["bri"].(int)
-	if bri < 1 || bri > 254 {
-		t.Fatalf("bri out of range: %d", bri)
+	if bri, _ := st["bri"].(int); bri < 1 || bri > 254 {
+		t.Fatalf("rgb bri out of range: %d", bri)
 	}
 }

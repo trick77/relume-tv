@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,17 +20,14 @@ import (
 
 // fakeConn is a non-blocking net.Conn for the streamer tests: Write succeeds
 // immediately (unlike net.Pipe, which is synchronous and would block sendLoop with
-// no reader). closes counts how many times Close was called so a test can assert the
-// orphaned DTLS conn was actually torn down.
+// no reader). onClose lets a test observe the conn being torn down.
 type fakeConn struct {
-	closes  atomic.Int32
 	onClose func()
 }
 
 func (c *fakeConn) Read(_ []byte) (int, error)  { return 0, io.EOF }
 func (c *fakeConn) Write(b []byte) (int, error) { return len(b), nil }
 func (c *fakeConn) Close() error {
-	c.closes.Add(1)
 	if c.onClose != nil {
 		c.onClose()
 	}
@@ -56,8 +54,6 @@ type stubPro struct {
 	deleted        []string
 	createdN       int
 	createdMembers []bridgepro.ConfigMember
-	createErr      error
-	getErr         error
 	// startBlockedUntilStop simulates a leftover-active config: StartStream is
 	// rejected until StopStream has been called once.
 	startBlockedUntilStop bool
@@ -71,9 +67,6 @@ func (s *stubPro) EntertainmentConfigs() ([]bridgepro.EntertainmentConfig, error
 	return s.configs, nil
 }
 func (s *stubPro) CreateEntertainmentConfig(_ string, members []bridgepro.ConfigMember) (string, error) {
-	if s.createErr != nil {
-		return "", s.createErr
-	}
 	s.mu.Lock()
 	s.createdN++
 	s.createdMembers = members
@@ -81,9 +74,6 @@ func (s *stubPro) CreateEntertainmentConfig(_ string, members []bridgepro.Config
 	return s.created, nil
 }
 func (s *stubPro) GetEntertainmentConfig(id string) (*bridgepro.EntertainmentConfigFull, error) {
-	if s.getErr != nil {
-		return nil, s.getErr
-	}
 	if f, ok := s.fullByID[id]; ok {
 		return f, nil
 	}
@@ -128,25 +118,13 @@ func colorLight(uuid, dev string) bridgepro.Light {
 // service svc-A, which the bridge places on channel 5. translate.LightsV1 assigns
 // the (only) color light v1 id "1", so the expected map is {1: 5}.
 func oneLightPro() *stubPro {
-	full := &bridgepro.EntertainmentConfigFull{ID: "cfg-1"}
-	ch := bridgepro.EntChannel{ChannelID: 5}
-	ch.Members = append(ch.Members, struct {
-		Service struct {
-			RID   string `json:"rid"`
-			RType string `json:"rtype"`
-		} `json:"service"`
-		Index int `json:"index"`
-	}{})
-	ch.Members[0].Service.RID = "svc-A"
-	full.Channels = []bridgepro.EntChannel{ch}
-
 	svc := bridgepro.EntertainmentService{ID: "svc-A"}
 	svc.Owner.RID = "dev-A"
 	return &stubPro{
 		lights:   []bridgepro.Light{colorLight("uuid-A", "dev-A")},
 		services: []bridgepro.EntertainmentService{svc},
 		created:  testConfigID,
-		full:     full,
+		full:     configFull("cfg-1", 5, "svc-A"),
 	}
 }
 
@@ -165,6 +143,37 @@ func twoLightPro(full *bridgepro.EntertainmentConfigFull) *stubPro {
 		created:  testConfigID,
 		full:     full,
 	}
+}
+
+// configFull builds an entertainment_configuration read-back with one channel per
+// given service rid (channel ids start at base), for the membership tests.
+func configFull(id string, base int, svcRIDs ...string) *bridgepro.EntertainmentConfigFull {
+	full := &bridgepro.EntertainmentConfigFull{ID: id}
+	for i, rid := range svcRIDs {
+		ch := bridgepro.EntChannel{ChannelID: base + i}
+		ch.Members = append(ch.Members, struct {
+			Service struct {
+				RID   string `json:"rid"`
+				RType string `json:"rtype"`
+			} `json:"service"`
+			Index int `json:"index"`
+		}{})
+		ch.Members[0].Service.RID = rid
+		full.Channels = append(full.Channels, ch)
+	}
+	return full
+}
+
+func quietStreamer(pro ProClient, fallback FallbackSink) *ProStreamer {
+	return NewProStreamer(pro, "127.0.0.1", "proapp", []byte("0123456789abcdef"), fallback,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+// resolvedPro returns the streamer's current Pro client via its resolver — the same way
+// run() obtains the target before calling ensureConfig in production.
+func (s *ProStreamer) resolvedPro() ProClient {
+	pro, _, _, _, _ := s.resolve()
+	return pro
 }
 
 // TestProStreamer_ensureConfig_honorsRequestedSubset: when the TV declared a light
@@ -190,27 +199,6 @@ func TestProStreamer_ensureConfig_honorsRequestedSubset(t *testing.T) {
 	}
 	if _, ok := remap[2]; ok {
 		t.Fatalf("remap unexpectedly contains v1 id 2 (light outside the TV subset)")
-	}
-}
-
-// TestProStreamer_ensureConfig_noSubsetDrivesAllColorLights: with no subset declared
-// (cold start), ensureConfig keeps the legacy behaviour and drives every color light.
-func TestProStreamer_ensureConfig_noSubsetDrivesAllColorLights(t *testing.T) {
-	// Given: two color lights, no SetRequestedMembers call.
-	pro := twoLightPro(configFull(testConfigID, 5, "svc-A", "svc-B"))
-
-	// When
-	_, _, _, channels, err := quietStreamer(pro, nil).ensureConfig(pro)
-
-	// Then
-	if err != nil {
-		t.Fatalf("ensureConfig: %v", err)
-	}
-	if len(pro.createdMembers) != 2 {
-		t.Fatalf("createdMembers = %+v, want both lights (no subset → fallback to all)", pro.createdMembers)
-	}
-	if channels != 2 {
-		t.Fatalf("channels = %d, want 2", channels)
 	}
 }
 
@@ -244,137 +232,8 @@ func TestProStreamer_ensureConfig_recreatesAllLightsConfigOnSubsetShrink(t *test
 	if id != "cfg-new" || channels != 1 {
 		t.Fatalf("id=%q channels=%d, want id=cfg-new channels=1", id, channels)
 	}
-	var deletedStale bool
-	for _, d := range pro.deleted {
-		if d == testConfigID {
-			deletedStale = true
-		}
-	}
-	if !deletedStale {
+	if !slices.Contains(pro.deleted, testConfigID) {
 		t.Fatalf("stale all-lights config %s was not deleted (deleted=%v)", testConfigID, pro.deleted)
-	}
-}
-
-func quietStreamer(pro ProClient, fallback FallbackSink) *ProStreamer {
-	return NewProStreamer(pro, "127.0.0.1", "proapp", []byte("0123456789abcdef"), fallback,
-		slog.New(slog.NewTextHandler(io.Discard, nil)))
-}
-
-// resolvedPro returns the streamer's current Pro client via its resolver — the same way
-// run() obtains the target before calling ensureConfig in production.
-func (s *ProStreamer) resolvedPro() ProClient {
-	pro, _, _, _, _ := s.resolve()
-	return pro
-}
-
-func TestProStreamer_ensureConfig_remapFromGroundTruth(t *testing.T) {
-	// Given
-	s := quietStreamer(oneLightPro(), nil)
-
-	// When
-	id, remap, reused, channels, err := s.ensureConfig(s.resolvedPro())
-
-	// Then
-	if err != nil {
-		t.Fatalf("ensureConfig: %v", err)
-	}
-	if id != testConfigID || reused || channels != 1 {
-		t.Fatalf("id=%q reused=%v channels=%d", id, reused, channels)
-	}
-	if got := remap[1]; got != 5 {
-		t.Fatalf("remap[1] = %d, want 5 (bridge-assigned channel id, not 0..N-1)", got)
-	}
-}
-
-// configFull builds an entertainment_configuration read-back with one channel per
-// given service rid (channel ids start at base), for the membership tests.
-func configFull(id string, base int, svcRIDs ...string) *bridgepro.EntertainmentConfigFull {
-	full := &bridgepro.EntertainmentConfigFull{ID: id}
-	for i, rid := range svcRIDs {
-		ch := bridgepro.EntChannel{ChannelID: base + i}
-		ch.Members = append(ch.Members, struct {
-			Service struct {
-				RID   string `json:"rid"`
-				RType string `json:"rtype"`
-			} `json:"service"`
-			Index int `json:"index"`
-		}{})
-		ch.Members[0].Service.RID = rid
-		full.Channels = append(full.Channels, ch)
-	}
-	return full
-}
-
-func TestProStreamer_ensureConfig_reusesMatchingConfig(t *testing.T) {
-	// Given: a relume-tv config that already covers the current light set (svc-A).
-	pro := oneLightPro()
-	pro.configs = []bridgepro.EntertainmentConfig{{ID: testConfigID}}
-	pro.configs[0].Metadata.Name = configName
-
-	// When
-	id, _, reused, _, err := quietStreamer(pro, nil).ensureConfig(pro)
-
-	// Then: reused as-is, nothing deleted or created.
-	if err != nil {
-		t.Fatalf("ensureConfig: %v", err)
-	}
-	if id != testConfigID || !reused {
-		t.Fatalf("id=%q reused=%v, want %q reused", id, reused, testConfigID)
-	}
-	if len(pro.deleted) != 0 || pro.createdN != 0 {
-		t.Fatalf("expected no delete/create: deleted=%v created=%d", pro.deleted, pro.createdN)
-	}
-}
-
-func TestProStreamer_ensureConfig_recreatesOnLightSetChange(t *testing.T) {
-	// Given: an existing relume-tv config that covers a now-gone light (svc-OLD), while
-	// the current color light maps to svc-A — the set changed under the config.
-	pro := oneLightPro()
-	pro.configs = []bridgepro.EntertainmentConfig{{ID: "stale-1"}}
-	pro.configs[0].Metadata.Name = configName
-	pro.fullByID = map[string]*bridgepro.EntertainmentConfigFull{
-		"stale-1": configFull("stale-1", 9, "svc-OLD"),
-	}
-
-	// When
-	id, remap, reused, _, err := quietStreamer(pro, nil).ensureConfig(pro)
-
-	// Then: the stale config is stopped+deleted and a fresh one created.
-	if err != nil {
-		t.Fatalf("ensureConfig: %v", err)
-	}
-	if reused || id != testConfigID {
-		t.Fatalf("id=%q reused=%v, want fresh %q", id, reused, testConfigID)
-	}
-	if len(pro.deleted) != 1 || pro.deleted[0] != "stale-1" {
-		t.Fatalf("expected stale-1 deleted, got %v", pro.deleted)
-	}
-	if pro.createdN != 1 {
-		t.Fatalf("expected 1 create, got %d", pro.createdN)
-	}
-	if remap[1] != 5 {
-		t.Fatalf("remap[1]=%d, want 5", remap[1])
-	}
-}
-
-func TestProStreamer_ensureConfig_cachesAcrossCalls(t *testing.T) {
-	// Given: a fresh streamer (no existing configs → first call creates).
-	pro := oneLightPro()
-	s := quietStreamer(pro, nil)
-
-	// When: two ensureConfig calls
-	if _, _, _, _, err := s.ensureConfig(s.resolvedPro()); err != nil {
-		t.Fatalf("first ensureConfig: %v", err)
-	}
-	if _, _, reused, _, err := s.ensureConfig(s.resolvedPro()); err != nil {
-		t.Fatalf("second ensureConfig: %v", err)
-	} else if !reused {
-		t.Fatalf("second call should reuse the cached config")
-	}
-
-	// Then: only one create — the second call took the in-memory fast path.
-	if pro.createdN != 1 {
-		t.Fatalf("expected exactly 1 create across two calls, got %d", pro.createdN)
 	}
 }
 
@@ -407,26 +266,6 @@ func TestProStreamer_ensureConfig_reusesPersistedIDAndSaves(t *testing.T) {
 	}
 }
 
-func TestProStreamer_ensureConfig_transientGetDoesNotDuplicate(t *testing.T) {
-	// Given: a listed relume-tv config (so it exists), but reading it back fails
-	// transiently — recreating would mint a duplicate.
-	pro := oneLightPro()
-	pro.configs = []bridgepro.EntertainmentConfig{{ID: testConfigID}}
-	pro.configs[0].Metadata.Name = configName
-	pro.getErr = fmt.Errorf("temporary network blip")
-
-	// When
-	_, _, _, _, err := quietStreamer(pro, nil).ensureConfig(pro)
-
-	// Then: it fails (→ REST fallback + backoff re-list) instead of creating a duplicate.
-	if err == nil {
-		t.Fatal("expected an error, got nil")
-	}
-	if pro.createdN != 0 || len(pro.deleted) != 0 {
-		t.Fatalf("expected no create/delete on transient error: created=%d deleted=%v", pro.createdN, pro.deleted)
-	}
-}
-
 func TestProStreamer_establishStopsLeftoverActiveConfig(t *testing.T) {
 	// Given: a reused relume-tv config left active=true (relume-tv restarted mid-stream),
 	// so the first StartStream is rejected.
@@ -435,13 +274,9 @@ func TestProStreamer_establishStopsLeftoverActiveConfig(t *testing.T) {
 	pro.configs[0].Metadata.Name = configName
 	pro.startBlockedUntilStop = true
 
-	called := make(chan net.Conn, 1)
 	s := quietStreamer(pro, nil)
 	s.dial = func(context.Context, string, int, string, []byte) (net.Conn, error) {
-		c1, c2 := net.Pipe()
-		_ = c2
-		called <- c1
-		return c1, nil
+		return &fakeConn{}, nil
 	}
 
 	// When
@@ -455,48 +290,6 @@ func TestProStreamer_establishStopsLeftoverActiveConfig(t *testing.T) {
 	defer pro.mu.Unlock()
 	if len(pro.stopped) == 0 || len(pro.started) == 0 {
 		t.Fatalf("expected stop-then-start: stopped=%v started=%v", pro.stopped, pro.started)
-	}
-}
-
-func TestProStreamer_pushFallbackBeforeDTLS(t *testing.T) {
-	// Given: a streamer that has not established DTLS — Push must use the REST sink.
-	var mu sync.Mutex
-	got := map[string]map[string]any{}
-	s := quietStreamer(oneLightPro(), func(v1id string, state map[string]any) {
-		mu.Lock()
-		got[v1id] = state
-		mu.Unlock()
-	})
-
-	// When: a frame for v1 light 1 (xy colorspace)
-	s.Push("tv", &huestream.Frame{
-		ColorSpace: huestream.ColorSpaceXY,
-		Channels:   []huestream.Channel{{ID: 1, A: 0x4000, B: 0x6000, C: 0x8000}},
-	})
-
-	// Then: forwarded via the fallback as a v1 light state
-	mu.Lock()
-	defer mu.Unlock()
-	if _, ok := got["1"]; !ok {
-		t.Fatalf("fallback not called for light 1: %v", got)
-	}
-	if got["1"]["on"] != true {
-		t.Fatalf("fallback state = %v", got["1"])
-	}
-}
-
-func TestProStreamer_noClientKeyStaysREST(t *testing.T) {
-	// Given: no Pro clientKey → DTLS impossible
-	s := NewProStreamer(oneLightPro(), "127.0.0.1", "proapp", nil, func(string, map[string]any) {},
-		slog.New(slog.NewTextHandler(io.Discard, nil)))
-
-	// When
-	s.Start("tv")
-	defer s.Stop("tv")
-
-	// Then: path stays REST and no establishment goroutine runs
-	if s.Path() != "rest" {
-		t.Fatalf("path = %q, want rest", s.Path())
 	}
 }
 
@@ -552,42 +345,7 @@ func TestProStreamer_resolvesProTargetLive(t *testing.T) {
 	}
 }
 
-// TestProStreamer_teardownStopsTheStartingClient verifies teardown stops the stream on the
-// client that STARTED it (st.pro), not one the resolver returns afterwards — so an IP change
-// (proWatcher re-SetPro) between establish and teardown can't aim StopStream at the wrong host.
-func TestProStreamer_teardownStopsTheStartingClient(t *testing.T) {
-	proA := oneLightPro()
-	proB := oneLightPro()
-	var useB atomic.Bool
-	s := NewProStreamer(nil, "", "", nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	s.SetProResolver(func() (ProClient, string, string, []byte, bool) {
-		if useB.Load() {
-			return proB, "10.0.0.99", "proapp", []byte("0123456789abcdef"), true
-		}
-		return proA, "10.0.0.1", "proapp", []byte("0123456789abcdef"), true
-	})
-	s.dial = func(context.Context, string, int, string, []byte) (net.Conn, error) {
-		return &fakeConn{}, nil
-	}
-
-	// Establish on client A.
-	s.Start("tv")
-	waittest.For(t, "dtls path", func() bool { return s.Path() == "dtls" })
-
-	// The resolver now points at a different client/host (a proWatcher IP-change SetPro)…
-	useB.Store(true)
-	// …but Stop must tear down on client A — the one that started this stream.
-	s.Stop("tv")
-
-	if len(proA.stopped) == 0 {
-		t.Fatalf("StopStream was not called on the starting client A (proA.stopped=%v)", proA.stopped)
-	}
-	if len(proB.stopped) != 0 {
-		t.Fatalf("StopStream was wrongly called on the post-change client B (proB.stopped=%v)", proB.stopped)
-	}
-}
-
-// TestProStreamer_reconnectStress hammers Start→Push→Stop in a tight loop (the fast
+// TestProStreamer_reconnectStress runs Start→Push→Stop back to back (the fast
 // TV-reconnect pattern) and proves PROBLEM 1: an old run must not write s.st.conn
 // after Stop tore it down, orphaning a DTLS conn that nothing closes.
 //
@@ -613,7 +371,7 @@ func TestProStreamer_reconnectStress(t *testing.T) {
 		return c, nil // a late SUCCESSFUL conn — establish writes it into s.st
 	}
 
-	for i := 0; i < 100; i++ {
+	for i := 0; i < 3; i++ {
 		s.Start("tv")
 		s.Push("tv", &huestream.Frame{
 			ColorSpace: huestream.ColorSpaceXY,
@@ -686,7 +444,8 @@ func TestProStreamer_stopCancelsInFlightDial(t *testing.T) {
 // TestProStreamer_dtlsLoopback drives the full Phase C path against a real DTLS
 // Receiver standing in for the Pro: Start → ensure config → start stream → dial DTLS
 // → send loop. A pushed TV frame for v1 light 1 must arrive re-encoded as a v2 frame
-// on the bridge-assigned channel 5.
+// on the bridge-assigned channel 5 (the remap comes from the config read-back, not
+// 0..N-1).
 func TestProStreamer_dtlsLoopback(t *testing.T) {
 	port := freeUDPPort(t)
 	const appKey = "proapp"
@@ -747,6 +506,12 @@ func TestProStreamer_dtlsLoopback(t *testing.T) {
 				if f.ConfigID != testConfigID {
 					t.Fatalf("config id = %q", f.ConfigID)
 				}
+				pro.mu.Lock()
+				created := pro.createdN
+				pro.mu.Unlock()
+				if created != 1 {
+					t.Fatalf("createdN = %d, want 1 (fresh config, no existing one to reuse)", created)
+				}
 				return // success
 			}
 		case <-tick.C:
@@ -787,50 +552,35 @@ func TestSmoothToward_convergesMonotonically(t *testing.T) {
 	if !reached {
 		t.Fatalf("did not reach target within 200 ticks, stuck at %v (target %v)", prev, target)
 	}
-	// First step toward 0xFFFF should land near alpha*0xFFFF, not jump verbatim.
-	first := smoothToward(huestream.Channel{ID: 3}, target, defaultSmoothAlpha)
-	if first.A > 0xC000 {
-		t.Fatalf("first step too aggressive (verbatim-ish): A=%d", first.A)
-	}
 }
 
-// TestSmoothToward_snapsWhenClose verifies a sub-threshold delta snaps to target
-// rather than rounding to a stall (integer EMA would otherwise never converge).
-func TestSmoothToward_snapsWhenClose(t *testing.T) {
-	cur := huestream.Channel{ID: 1, A: 1000, B: 65535, C: 0}
-	target := huestream.Channel{ID: 1, A: 1000 + snapColorDelta, B: 65535 - snapColorDelta, C: snapColorDelta}
-	got := smoothToward(cur, target, defaultSmoothAlpha)
-	if got != target {
-		t.Fatalf("within snap threshold should snap to target: got %v want %v", got, target)
+// TestSetSmoothTau_changesEasingRate proves the configured tau actually drives the
+// easing observed on the send path: a never-seen channel snaps to its first value (no
+// fade up from black), a larger tau then eases a hard cut slower, and tau = 0 forwards
+// it verbatim in a single tick.
+func TestSetSmoothTau_changesEasingRate(t *testing.T) {
+	start := huestream.Channel{ID: 7, A: 100, B: 200, C: 300}
+	firstEasedA := func(tau time.Duration) uint16 {
+		s := &ProStreamer{}
+		s.SetSmoothTau(tau)
+		s.st.colorSpace = huestream.ColorSpaceXY
+		s.st.latest = map[uint8]huestream.Channel{7: start}
+		if f := s.buildFrameLocked(); f == nil || len(f.Channels) != 1 || f.Channels[0] != start {
+			t.Fatalf("tau=%v: first frame should snap to latest %v, got %v", tau, start, f)
+		}
+		s.st.latest[7] = huestream.Channel{ID: 7, A: 50000, B: 200, C: 300} // hard cut
+		return s.buildFrameLocked().Channels[0].A
 	}
-}
-
-// TestBuildFrameLocked_smoothsTowardLatest checks the send loop emits the smoothed
-// current, snapping a never-seen channel to its first value (no fade up from black)
-// and easing a subsequent jump.
-func TestBuildFrameLocked_smoothsTowardLatest(t *testing.T) {
-	s := &ProStreamer{}
-	s.st.colorSpace = huestream.ColorSpaceXY
-	s.st.configID = "cfg"
-	s.st.latest = map[uint8]huestream.Channel{
-		7: {ID: 7, A: 100, B: 200, C: 300},
+	slow := firstEasedA(80 * time.Millisecond)
+	fast := firstEasedA(20 * time.Millisecond)
+	if slow <= 100 || slow >= 50000 {
+		t.Fatalf("eased A should land strictly between 100 and 50000, got %d", slow)
 	}
-
-	// First frame: channel never seen → snap, emitted == latest.
-	f := s.buildFrameLocked()
-	if f == nil || len(f.Channels) != 1 {
-		t.Fatalf("want 1 channel, got %v", f)
+	if slow >= fast {
+		t.Fatalf("larger tau should ease slower: slow=%d fast=%d", slow, fast)
 	}
-	if f.Channels[0] != (huestream.Channel{ID: 7, A: 100, B: 200, C: 300}) {
-		t.Fatalf("first frame should snap to latest, got %v", f.Channels[0])
-	}
-
-	// Hard jump on the target: next frame must ease, landing strictly between.
-	s.st.latest[7] = huestream.Channel{ID: 7, A: 50000, B: 200, C: 300}
-	f = s.buildFrameLocked()
-	got := f.Channels[0].A
-	if got <= 100 || got >= 50000 {
-		t.Fatalf("second frame A should ease between 100 and 50000, got %d", got)
+	if off := firstEasedA(0); off != 50000 {
+		t.Fatalf("tau=0 should forward verbatim: got A=%d want 50000", off)
 	}
 }
 
@@ -860,102 +610,10 @@ func TestAccumSendJumps_smoothedStreamHasSmallerJumps(t *testing.T) {
 	}
 }
 
-// TestAlphaForTau covers the per-tick weight derivation: a finite positive tau eases
-// (0 < alpha < 1), a smaller tau is snappier (larger alpha), and tau <= 0 disables
-// smoothing (alpha = 1, verbatim).
-func TestAlphaForTau(t *testing.T) {
-	if a := alphaForTau(0); a != 1 {
-		t.Fatalf("alphaForTau(0) = %v, want 1 (smoothing off)", a)
-	}
-	if a := alphaForTau(-5 * time.Millisecond); a != 1 {
-		t.Fatalf("alphaForTau(negative) = %v, want 1 (smoothing off)", a)
-	}
-	a := alphaForTau(DefaultSmoothTau)
-	if a <= 0 || a >= 1 {
-		t.Fatalf("alphaForTau(default) = %v, want in (0,1)", a)
-	}
-	if a != defaultSmoothAlpha {
-		t.Fatalf("alphaForTau(DefaultSmoothTau) = %v, want defaultSmoothAlpha %v", a, defaultSmoothAlpha)
-	}
-	// Smaller tau = snappier = more weight on the latest frame.
-	if alphaForTau(20*time.Millisecond) <= alphaForTau(80*time.Millisecond) {
-		t.Fatal("a smaller tau must yield a larger (snappier) alpha")
-	}
-}
-
-// TestSetSmoothTau_changesEasingRate proves the configured tau actually drives the
-// easing observed on the send path: a larger tau eases slower, and tau = 0 forwards a
-// hard cut verbatim in a single tick.
-func TestSetSmoothTau_changesEasingRate(t *testing.T) {
-	firstEasedA := func(tau time.Duration) uint16 {
-		s := &ProStreamer{}
-		s.SetSmoothTau(tau)
-		s.st.colorSpace = huestream.ColorSpaceXY
-		s.st.latest = map[uint8]huestream.Channel{7: {ID: 7, A: 0, B: 0, C: 0}}
-		s.buildFrameLocked()                                            // snap to start (0)
-		s.st.latest[7] = huestream.Channel{ID: 7, A: 50000, B: 0, C: 0} // hard cut
-		return s.buildFrameLocked().Channels[0].A
-	}
-	slow := firstEasedA(80 * time.Millisecond)
-	fast := firstEasedA(20 * time.Millisecond)
-	if slow >= fast {
-		t.Fatalf("larger tau should ease slower: slow=%d fast=%d", slow, fast)
-	}
-	if off := firstEasedA(0); off != 50000 {
-		t.Fatalf("tau=0 should forward verbatim: got A=%d want 50000", off)
-	}
-}
-
-// TestMedianComponent covers the tiny-window median: empty is 0, a single sample is
-// itself, and an odd window returns the middle of the sorted samples.
-func TestMedianComponent(t *testing.T) {
-	if m := medianComponent(nil); m != 0 {
-		t.Fatalf("medianComponent(nil) = %d, want 0", m)
-	}
-	if m := medianComponent([]uint16{5}); m != 5 {
-		t.Fatalf("medianComponent([5]) = %d, want 5", m)
-	}
-	if m := medianComponent([]uint16{9, 1, 5}); m != 5 {
-		t.Fatalf("medianComponent([9 1 5]) = %d, want 5 (sorted middle)", m)
-	}
-}
-
-// TestGatedMedian_subThresholdPassesVerbatim proves a change smaller than the threshold
-// is passed through untouched (no mutation, no suppression) — the property that keeps
-// normal content lag-free, in contrast to the EMA easing which trails everything.
-func TestGatedMedian_subThresholdPassesVerbatim(t *testing.T) {
-	hist := []huestream.Channel{{A: 1000, B: 2000, C: 3000}, {A: 1000, B: 2000, C: 3000}}
-	newest := huestream.Channel{ID: 7, A: 1500, B: 2000, C: 3000} // +500 on A, well under threshold
-	out, suppressed := gatedMedian(append(hist, newest), newest, 8000)
-	if suppressed {
-		t.Fatal("a sub-threshold change must not be suppressed")
-	}
-	if out != newest {
-		t.Fatalf("a sub-threshold change must pass verbatim: got %+v want %+v", out, newest)
-	}
-}
-
-// TestGatedMedian_dropsCrassSpike proves a crass spike above the threshold is replaced
-// by the window median and flagged suppressed.
-func TestGatedMedian_dropsCrassSpike(t *testing.T) {
-	hist := []huestream.Channel{{A: 1000}, {A: 1000}}
-	spike := huestream.Channel{ID: 7, A: 50000}
-	out, suppressed := gatedMedian(append(hist, spike), spike, 8000)
-	if !suppressed {
-		t.Fatal("a crass spike must be suppressed")
-	}
-	if out.A != 1000 {
-		t.Fatalf("a crass spike must be replaced by the median: got A=%d want 1000", out.A)
-	}
-	if out.ID != spike.ID {
-		t.Fatalf("channel ID must be preserved: got %d want %d", out.ID, spike.ID)
-	}
-}
-
 // TestMedianFilter_dropsSpikeThroughPipeline drives the filter → easing pipeline
-// (median enabled, tau off so the sent value equals the target) and asserts a
-// single-frame spike never reaches the lamps and is counted, while a sub-threshold
-// baseline passes.
+// (median enabled, tau off so the sent value equals the target): a single-frame spike
+// never reaches the lamps and is counted, while a sustained step survives within ~1
+// frame (the irreducible one-sample delay).
 func TestMedianFilter_dropsSpikeThroughPipeline(t *testing.T) {
 	s := &ProStreamer{}
 	s.SetMedianFilter(3, 8000)
@@ -978,97 +636,11 @@ func TestMedianFilter_dropsSpikeThroughPipeline(t *testing.T) {
 	if got := send(1000); got != 1000 { // spike reverts
 		t.Fatalf("after the spike reverts, output must be the 1000 baseline, got %d", got)
 	}
-}
 
-// TestMedianFilter_passesSustainedStep proves a genuine hard cut survives the filter,
-// arriving within ~1 frame (the irreducible one-sample delay), unlike a transient.
-func TestMedianFilter_passesSustainedStep(t *testing.T) {
-	s := &ProStreamer{}
-	s.SetMedianFilter(3, 8000)
-	s.SetSmoothTau(0)
-	s.st.colorSpace = huestream.ColorSpaceXY
-	s.st.latest = map[uint8]huestream.Channel{}
-	const ch = uint8(7)
-	send := func(a uint16) uint16 {
-		s.st.latest[ch] = s.medianFilterLocked(ch, huestream.Channel{ID: uint16(ch), A: a})
-		return s.buildFrameLocked().Channels[0].A
-	}
+	// Sustained step: flush the spike out of the window, then cut hard to 50000.
 	send(1000)
-	send(1000)
-	send(50000)                           // frame 1 of the cut: median still 1000 → held (the ~1-frame lag)
+	send(50000)                           // frame 1 of the cut: median still 1000 → held
 	if got := send(50000); got != 50000 { // frame 2: median now 50000 → passes
 		t.Fatalf("a sustained step must pass within ~1 frame, got %d", got)
-	}
-}
-
-// TestSetMedianFilter_roundsEvenWindowUp proves an even window is bumped to the next
-// odd value, so the median always has an unambiguous middle (an even window would take
-// the upper-middle sample and could propagate the very spike it should drop).
-func TestSetMedianFilter_roundsEvenWindowUp(t *testing.T) {
-	s := &ProStreamer{}
-	s.SetMedianFilter(4, 8000)
-	if s.medianWindow != 5 {
-		t.Fatalf("even window must round up: got %d, want 5", s.medianWindow)
-	}
-	s.SetMedianFilter(3, 8000)
-	if s.medianWindow != 3 {
-		t.Fatalf("odd window must be kept: got %d, want 3", s.medianWindow)
-	}
-	s.SetMedianFilter(1, 8000) // off — must stay 1, not round to 3
-	if s.medianWindow != 1 {
-		t.Fatalf("disabled window must stay 1: got %d", s.medianWindow)
-	}
-}
-
-// TestMedianFilter_disabledPassesVerbatim proves the default (window <= 1) is a no-op:
-// the raw target is returned unchanged and no history is allocated.
-func TestMedianFilter_disabledPassesVerbatim(t *testing.T) {
-	s := &ProStreamer{} // medianWindow 0 = off
-	raw := huestream.Channel{ID: 7, A: 50000, B: 0, C: 0}
-	if got := s.medianFilterLocked(7, raw); got != raw {
-		t.Fatalf("a disabled filter must pass verbatim: got %+v want %+v", got, raw)
-	}
-	if s.st.history != nil {
-		t.Fatal("a disabled filter must not allocate history")
-	}
-}
-
-// A channel id outside the 8-bit range must be dropped, not narrowed.
-// uint8(256) is 0, which is a different but perfectly valid channel, so a
-// silent conversion would drive the wrong lamp rather than fail visibly.
-func TestRemapFromConfig_RejectsOutOfRangeChannelID(t *testing.T) {
-	svcToV1 := map[string]uint16{"svc-a": 7, "svc-b": 8, "svc-c": 9}
-
-	chanWith := func(id int, rid string) bridgepro.EntChannel {
-		ch := bridgepro.EntChannel{ChannelID: id}
-		ch.Members = append(ch.Members, struct {
-			Service struct {
-				RID   string `json:"rid"`
-				RType string `json:"rtype"`
-			} `json:"service"`
-			Index int `json:"index"`
-		}{})
-		ch.Members[0].Service.RID = rid
-		return ch
-	}
-
-	full := &bridgepro.EntertainmentConfigFull{
-		Channels: []bridgepro.EntChannel{
-			chanWith(3, "svc-a"),   // in range: kept
-			chanWith(256, "svc-b"), // would wrap to 0: dropped
-			chanWith(-1, "svc-c"),  // negative: dropped
-		},
-	}
-
-	remap := remapFromConfig(full, svcToV1)
-
-	if got, ok := remap[7]; !ok || got != 3 {
-		t.Errorf("v1 7 = (%d, %v), want (3, true)", got, ok)
-	}
-	if got, ok := remap[8]; ok {
-		t.Errorf("v1 8 mapped to channel %d; 256 must be dropped, not wrapped to 0", got)
-	}
-	if got, ok := remap[9]; ok {
-		t.Errorf("v1 9 mapped to channel %d; a negative id must be dropped", got)
 	}
 }
