@@ -11,8 +11,8 @@ require (
 
 require (
 	github.com/pion/logging v0.2.4 // indirect
-	github.com/pion/transport/v5 v5.1.6 // indirect
-	golang.org/x/crypto v0.60.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	github.com/pion/transport/v5 v5.1.7 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 )
