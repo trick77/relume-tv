@@ -55,12 +55,7 @@ All repo content is English.
   /data volumes of existing installs; `:nonroot` breaks every install.
 - Web UI :33100, no auth, read-only. State `/data/relume-tv.json` holds the Pro appKey/clientkey and
   TV tokens: gitignored, never commit.
-- Gate: `ship check` ([ship](https://github.com/trick77/ship), `ship.yaml`; `ship` is the `ship()` from ship's README). `ship hooks` once per clone: pre-push runs it. CI on every pull request (by hand: `gh workflow run CI --ref <branch>`); release by hand only: `gh workflow run Release -f
-  bump=patch` (plain tag, amd64+arm64 image to ghcr.io).
+- Gate: `make check`. Release by hand only: `gh workflow run Release -f bump=patch`.
 - Commit subjects + PR titles: Go style `area: what` (`setup: …`, `clipv1: …`), gated by ship; release notes list them by area.
 - Fresh clone: `make hooks` before the first push (no Makefile: `go run github.com/trick77/ship@master hooks`; check, conform and init install it too); without the pre-push hook a push skips the gate.
 - Keep x/net, x/sys, x/crypto upgraded: go 1.26 with an old x/net failed to link (`syscall.recvmsg`).
-
-## status
-Verified end to end on a real 65OLED806 + Bridge Pro (2026-06-16). Next: M4 phase D, config
-persistence + activation lifecycle.
