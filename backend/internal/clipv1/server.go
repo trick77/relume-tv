@@ -377,18 +377,24 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 	})
 }
 
-// usernameSegment is the {user} segment of a CLIP v1 path, the TV's credential.
-var usernameSegment = regexp.MustCompile(`^/+api/+[^/?]+`)
+// usernameSegments are the credentials in a CLIP v1 path: the {user} segment and
+// the one a DELETE /api/{user}/config/whitelist/{username} removes.
+var usernameSegments = regexp.MustCompile(`^(/+api/+)([^/?]+)(?:(/+config/+whitelist/+)([^/?]+))?`)
 
-// maskUsername hides the {user} segment of a CLIP v1 path or request URI.
+// maskUsername hides the usernames in a CLIP v1 path or request URI.
 func maskUsername(uri string) string {
-	return usernameSegment.ReplaceAllStringFunc(uri, func(m string) string {
-		i := strings.LastIndexByte(m, '/') + 1
-		if m[i:] == "config" { // GET /api/config carries no username
-			return m
-		}
-		return m[:i] + config.MaskToken(m[i:])
-	})
+	m := usernameSegments.FindStringSubmatch(uri)
+	if m == nil {
+		return uri
+	}
+	user, whitelisted := m[2], m[4]
+	if user != "config" { // GET /api/config carries no username
+		user = config.MaskToken(user)
+	}
+	if whitelisted != "" {
+		whitelisted = config.MaskToken(whitelisted)
+	}
+	return m[1] + user + m[3] + whitelisted + uri[len(m[0]):]
 }
 
 // LogPath is the request path as the log may show it, without the TV's username.

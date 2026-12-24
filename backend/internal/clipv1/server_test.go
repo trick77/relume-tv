@@ -532,14 +532,21 @@ func TestLog_entertainmentSessionAndProFailures(t *testing.T) {
 }
 
 func TestMaskUsername(t *testing.T) {
-	const user = "0123456789abcdef0123456789abcdef"
+	const (
+		user  = "0123456789abcdef0123456789abcdef"
+		other = "fedcba9876543210fedcba9876543210"
+	)
 	for in, want := range map[string]string{
-		"/api/" + user:                 "/api/0123…",
-		"/api/" + user + "/lights?x=1": "/api/0123…/lights?x=1",
-		"//api//" + user + "/lights":   "//api//0123…/lights",
-		"/api/config":                  "/api/config",
-		"/api":                         "/api",
-		"/description.xml":             "/description.xml",
+		"/api/" + user:                                          "/api/0123…",
+		"/api/" + user + "/lights?x=1":                          "/api/0123…/lights?x=1",
+		"//api//" + user + "/lights":                            "//api//0123…/lights",
+		"/api/" + user + "/config/whitelist/" + other + "?x=1":  "/api/0123…/config/whitelist/fedc…?x=1",
+		"/api/" + user + "//config//whitelist//" + other + "/x": "/api/0123…//config//whitelist//fedc…/x",
+		"/api/" + user + "/config/whitelist":                    "/api/0123…/config/whitelist",
+		"/api/" + user + "/config":                              "/api/0123…/config",
+		"/api/config":                                           "/api/config",
+		"/api":                                                  "/api",
+		"/description.xml":                                      "/description.xml",
 	} {
 		if got := maskUsername(in); got != want {
 			t.Errorf("maskUsername(%q) = %q, want %q", in, got, want)

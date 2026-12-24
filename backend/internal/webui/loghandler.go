@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+
+	"github.com/trick77/ship/kit/logging"
 )
 
 // maxAttrsLen caps the formatted attribute string so a single event that logs a
@@ -17,7 +19,8 @@ type logHandler struct {
 }
 
 // NewLogHandler returns a slog.Handler that delegates to next and mirrors every
-// record into the hub as an Event for the UI's live tail.
+// record into the hub as an Event for the UI's live tail. The tail has no login, so
+// what looks like a secret is masked here as next masks it on stderr.
 func NewLogHandler(next slog.Handler, h *Hub) slog.Handler {
 	return &logHandler{next: next, hub: h}
 }
@@ -30,7 +33,7 @@ func (l *logHandler) Handle(ctx context.Context, rec slog.Record) error {
 	l.hub.PublishEvent(Event{
 		Time:  rec.Time.UTC().Format("2006-01-02T15:04:05Z07:00"),
 		Level: rec.Level.String(),
-		Msg:   rec.Message,
+		Msg:   logging.Redact(rec.Message),
 		Attrs: l.formatAttrs(rec),
 	})
 	return l.next.Handle(ctx, rec)
@@ -71,7 +74,7 @@ func (l *logHandler) formatAttrs(rec slog.Record) string {
 		}
 		b.WriteString(a.Key)
 		b.WriteByte('=')
-		b.WriteString(quoteValue(a.Value.String()))
+		b.WriteString(quoteValue(logging.Redact(a.Value.String())))
 		return true
 	}
 	for _, a := range l.attrs {
