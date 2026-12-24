@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -357,6 +359,29 @@ func TestTVHandler_servesProbesAndPassesTheRestToClip(t *testing.T) {
 		if rec.Code != want {
 			t.Errorf("GET %s = %d, want %d", path, rec.Code, want)
 		}
+	}
+}
+
+func TestServeTV_takenPortLogsNoStarted(t *testing.T) {
+	// Given
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = taken.Close() }()
+	srv := newTVServer(0, http.NotFoundHandler())
+	srv.Addr = taken.Addr().String()
+	var buf bytes.Buffer
+
+	// When
+	err = serveTV(t.Context(), srv, slog.New(slog.NewTextHandler(&buf, nil)))
+
+	// Then
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Errorf("err = %v, want EADDRINUSE", err)
+	}
+	if strings.Contains(buf.String(), "started") {
+		t.Errorf("logged started without a bound port: %s", buf.String())
 	}
 }
 
