@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/trick77/ship/kit/logging"
+
 	"github.com/trick77/relume-tv/internal/bridgepro"
 	"github.com/trick77/relume-tv/internal/translate"
 )
@@ -190,7 +192,7 @@ func (p *LightProvider) fetch() {
 			p.fetchedAt = time.Now()
 			if p.log != nil && time.Since(p.lastStaleLog) >= errLogInterval {
 				p.lastStaleLog = time.Now()
-				p.log.Warn("reading lights from hue bridge pro failed, serving the last known list", "err", err)
+				p.log.Warn("reading lights from hue bridge pro failed, serving the last known list", logging.Err(err))
 			}
 		}
 		return
@@ -329,7 +331,7 @@ func (p *LightProvider) recordForwardErr(err error) {
 		p.errCount = 0
 		p.lastErrLog = now
 		p.errMu.Unlock()
-		p.log.Warn("forwarding lights to hue bridge pro failing", "failures", count, "last_err", err)
+		p.log.Warn("forwarding lights to hue bridge pro failing", "failures", count, logging.Err(err))
 		return
 	}
 	p.errMu.Unlock()

@@ -91,13 +91,23 @@ func (p *BridgePro) LogValue() slog.Value {
 	}
 	attrs := make([]slog.Attr, 0, 3)
 	if p.Name != "" {
-		attrs = append(attrs, slog.String("name", p.Name))
+		attrs = append(attrs, slog.String("pro_name", p.Name))
 	}
 	if p.BridgeID != "" {
-		attrs = append(attrs, slog.String("id", p.BridgeID))
+		attrs = append(attrs, slog.String("pro_id", p.BridgeID))
 	}
 	attrs = append(attrs, slog.String("host", p.Host))
 	return slog.GroupValue(attrs...)
+}
+
+// MaskToken shortens a Hue username or application key for the log: either one alone
+// controls the lights, and the web UI shows the log without a login. The first
+// characters stay, enough to tell two clients apart.
+func MaskToken(token string) string {
+	if len(token) < 16 {
+		return "…"
+	}
+	return token[:4] + "…"
 }
 
 // CurrentSchemaVersion is the schema version this binary writes. Bump it whenever a

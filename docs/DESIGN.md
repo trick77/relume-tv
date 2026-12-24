@@ -130,7 +130,7 @@ no authentication, so under `network_mode: host` it is reachable by anyone on th
 - **State delivery.** `GET /api/state` returns a JSON snapshot; `GET /api/events` is a
   Server-Sent Events stream pushing snapshot updates plus a live log tail. The log tail is
   captured non-invasively by teeing the existing `slog` logger into the hub
-  (`webui.NewLogHandler`), so it mirrors exactly what goes to stderr.
+  (`webui.NewLogHandler`), so it mirrors every line that goes to stderr (there as ECS JSON).
 - **No secrets.** App keys, client keys and the cert fingerprint never appear in any snapshot
   (asserted by a test).
 - **No authentication** — with `network_mode: host` the port is reachable on the LAN, so the UI

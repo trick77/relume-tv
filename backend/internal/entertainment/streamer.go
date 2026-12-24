@@ -13,9 +13,12 @@ import (
 
 	"github.com/pion/dtls/v3"
 	"github.com/trick77/relume-tv/internal/bridgepro"
+	"github.com/trick77/relume-tv/internal/config"
 	"github.com/trick77/relume-tv/internal/huestream"
+	"github.com/trick77/relume-tv/internal/netutil"
 	"github.com/trick77/relume-tv/internal/translate"
 
+	"github.com/trick77/ship/kit/logging"
 	"github.com/trick77/ship/kit/run"
 )
 
@@ -382,7 +385,7 @@ func (s *ProStreamer) Start(remote string) {
 		// No usable Pro pairing yet (fresh install before autoPairPro completes, or no
 		// clientKey on this pairing). Stay on the REST fallback; the next stream after
 		// pairing completes resolves the live target and engages DTLS.
-		s.log.Info("hue bridge pro entertainment: no usable pairing yet, staying on REST forward", "tv", remote)
+		s.log.Info("no usable hue bridge pro pairing yet, staying on REST forward", netutil.Peer(remote))
 		s.setPath("rest")
 		return
 	}
@@ -391,7 +394,7 @@ func (s *ProStreamer) Start(remote string) {
 	s.cancel = cancel
 	s.done = done
 	s.running = true
-	s.log.Info("hue bridge pro entertainment: TV stream started, establishing DTLS path", "tv", remote)
+	s.log.Info("TV stream started, establishing DTLS path to the hue bridge pro", netutil.Peer(remote))
 	go s.run(ctx, done)
 }
 
@@ -423,7 +426,7 @@ func (s *ProStreamer) Stop(remote string) {
 		<-done
 	}
 	s.teardown()
-	s.log.Info("hue bridge pro entertainment: TV stream stopped, torn down hue bridge pro path", "tv", remote)
+	s.log.Info("TV stream stopped, torn down hue bridge pro path", netutil.Peer(remote))
 }
 
 // Push routes one decoded TV frame. With DTLS up it updates the per-channel colours
@@ -514,7 +517,7 @@ func (s *ProStreamer) run(ctx context.Context, done chan struct{}) {
 	for ctx.Err() == nil {
 		if err := s.establish(ctx); err != nil {
 			s.setPath("rest")
-			s.log.Warn("hue bridge pro entertainment unavailable, falling back to REST forward", "err", err)
+			s.log.Warn("hue bridge pro entertainment unavailable, falling back to REST forward", logging.Err(err))
 			if !run.Sleep(ctx, backoff) {
 				return
 			}
@@ -542,26 +545,26 @@ func (s *ProStreamer) establish(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("ensure config: %w", err)
 	}
-	s.log.Info("hue bridge pro entertainment config ready", "id", configID, "name", configName, "reused", reused, "channels", channels)
+	s.log.Info("hue bridge pro entertainment config ready", "config_id", configID, "config_name", configName, "reused", reused, "channels", channels)
 
 	if err := pro.StartStream(configID); err != nil {
 		// A reused config can be left active=true if relume-tv restarted mid-stream
 		// (the Pro keeps the area active, ownerless). Starting an already-active
 		// configuration is rejected, so stop it and retry once — otherwise Phase C
 		// would fall back to REST permanently on every subsequent run.
-		s.log.Warn("hue bridge pro entertainment start rejected, stopping a leftover-active config and retrying", "id", configID, "err", err)
+		s.log.Warn("hue bridge pro entertainment start rejected, stopping a leftover-active config and retrying", "config_id", configID, logging.Err(err))
 		_ = pro.StopStream(configID)
 		if err := pro.StartStream(configID); err != nil {
 			return fmt.Errorf("start stream (after stop): %w", err)
 		}
 	}
-	s.log.Info("hue bridge pro entertainment stream started", "id", configID)
+	s.log.Info("hue bridge pro entertainment stream started", "config_id", configID)
 
 	port := s.port
 	if port == 0 {
 		port = 2100
 	}
-	s.log.Info("hue bridge pro DTLS stream connecting", "host", fmt.Sprintf("%s:%d", host, port), "identity", appKey)
+	s.log.Info("hue bridge pro DTLS stream connecting", "host", host, "port", port, "app_key", config.MaskToken(appKey))
 	conn, err := s.dial(ctx, host, port, appKey, clientKey)
 	if err != nil {
 		_ = pro.StopStream(configID)
@@ -632,7 +635,7 @@ func (s *ProStreamer) sendLoop(ctx context.Context) {
 			accumSendJumps(lastSent, frame, &briJump, &colJump)
 			lastSent = frame
 			if _, err := conn.Write(huestream.Encode(frame)); err != nil {
-				s.log.Warn("hue bridge pro DTLS send failed, dropping to REST fallback", "err", err)
+				s.log.Warn("hue bridge pro DTLS send failed, dropping to REST fallback", logging.Err(err))
 				s.teardown()
 				return
 			}
@@ -727,9 +730,9 @@ func (s *ProStreamer) teardown() {
 	// one — after an IP change the new target's StopStream would address the wrong host.
 	if configID != "" && pro != nil {
 		if err := pro.StopStream(configID); err != nil {
-			s.log.Warn("hue bridge pro entertainment stop stream", "id", configID, "err", err)
+			s.log.Warn("stopping the hue bridge pro entertainment stream failed", "config_id", configID, logging.Err(err))
 		} else {
-			s.log.Info("hue bridge pro entertainment stream stopped", "id", configID)
+			s.log.Info("hue bridge pro entertainment stream stopped", "config_id", configID)
 		}
 	}
 }
@@ -861,10 +864,10 @@ func (s *ProStreamer) ensureConfig(pro ProClient) (id string, remap map[uint16]u
 		case gerr == nil:
 			// The color-light set changed under the config — stop (in case it is
 			// active) and delete it so it never lingers or hits the Pro's area limit.
-			s.log.Info("hue bridge pro entertainment config stale (light set changed), recreating", "id", id)
+			s.log.Info("hue bridge pro entertainment config stale (light set changed), recreating", "config_id", id)
 			_ = pro.StopStream(id)
 			if derr := pro.DeleteEntertainmentConfig(id); derr != nil {
-				s.log.Warn("hue bridge pro entertainment delete stale config", "id", id, "err", derr)
+				s.log.Warn("deleting the stale hue bridge pro entertainment config failed", "config_id", id, logging.Err(derr))
 			}
 		default:
 			// The candidate is in the authoritative list yet GetEntertainmentConfig

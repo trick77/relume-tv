@@ -14,7 +14,11 @@ import (
 	"time"
 
 	"github.com/pion/dtls/v3"
+	"github.com/trick77/ship/kit/logging"
+
+	"github.com/trick77/relume-tv/internal/config"
 	"github.com/trick77/relume-tv/internal/huestream"
+	"github.com/trick77/relume-tv/internal/netutil"
 )
 
 // KeyLookup returns the DTLS pre-shared key for a client identity (the Hue
@@ -75,6 +79,21 @@ func NewReceiver(bindIP string, lookup KeyLookup, log *slog.Logger) *Receiver {
 	return &Receiver{bindIP: bindIP, lookup: lookup, log: log}
 }
 
+// psk is the DTLS key callback: the clientkey of the identity the client presents.
+// The identity is the TV's username, a credential: masked in the log and in the
+// error, which the handshake failure logs.
+func (r *Receiver) psk(hint []byte) ([]byte, error) {
+	id := string(hint)
+	user := config.MaskToken(id)
+	key, ok := r.lookup(id)
+	if !ok {
+		r.log.Warn("unknown DTLS identity", "user", user)
+		return nil, fmt.Errorf("unknown psk identity %q", user)
+	}
+	r.log.Info("DTLS client authenticating", "user", user)
+	return key, nil
+}
+
 // Run listens for the entertainment DTLS stream until ctx is cancelled.
 func (r *Receiver) Run(ctx context.Context) error {
 	port := r.Port
@@ -83,21 +102,10 @@ func (r *Receiver) Run(ctx context.Context) error {
 	}
 	addr := &net.UDPAddr{IP: net.ParseIP(r.bindIP), Port: port}
 
-	psk := func(hint []byte) ([]byte, error) {
-		id := string(hint)
-		key, ok := r.lookup(id)
-		if !ok {
-			r.log.Warn("entertainment: unknown DTLS identity", "identity", id)
-			return nil, fmt.Errorf("unknown psk identity %q", id)
-		}
-		r.log.Info("entertainment: DTLS client authenticating", "identity", id)
-		return key, nil
-	}
-
 	// Hue uses DTLS 1.2 PSK with TLS_PSK_WITH_AES_128_GCM_SHA256, and its clients
 	// do not use the extended master secret — disable it for compatibility.
 	listener, err := dtls.ListenWithOptions("udp", addr,
-		dtls.WithPSK(psk),
+		dtls.WithPSK(r.psk),
 		dtls.WithCipherSuites(dtls.TLS_PSK_WITH_AES_128_GCM_SHA256),
 		dtls.WithExtendedMasterSecret(dtls.DisableExtendedMasterSecret),
 	)
@@ -105,7 +113,7 @@ func (r *Receiver) Run(ctx context.Context) error {
 		return fmt.Errorf("entertainment dtls listen on %s: %w", addr, err)
 	}
 	defer func() { _ = listener.Close() }()
-	r.log.Info("entertainment receiver started (DTLS-PSK on udp :2100)", "bind", addr.String())
+	r.log.Info("entertainment receiver up (DTLS-PSK on UDP)", "addr", addr.String())
 
 	go func() { <-ctx.Done(); _ = listener.Close() }()
 
@@ -115,7 +123,7 @@ func (r *Receiver) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			r.log.Warn("entertainment accept", "err", aerr)
+			r.log.Warn("accepting a DTLS connection failed", logging.Err(aerr))
 			continue
 		}
 		go r.handle(ctx, conn)
@@ -131,7 +139,7 @@ func (r *Receiver) handle(ctx context.Context, conn net.Conn) {
 		err := dc.HandshakeContext(hctx)
 		cancel()
 		if err != nil {
-			r.log.Warn("entertainment handshake failed", "from", remote, "err", err)
+			r.log.Warn("DTLS handshake failed", netutil.Peer(remote), logging.Err(err))
 			return
 		}
 	}
@@ -152,7 +160,7 @@ func (r *Receiver) handle(ctx context.Context, conn net.Conn) {
 		close(mine.done)
 	}()
 	if replaced != nil {
-		r.log.Info("entertainment: new TV stream replaces the previous session", "from", remote, "previous", replaced.conn.RemoteAddr().String())
+		r.log.Info("new TV stream replaces the previous session", netutil.Peer(remote), "previous", replaced.conn.RemoteAddr().String())
 		_ = replaced.conn.Close()
 		<-replaced.done
 		// A third session may have replaced this one while it waited; then this
@@ -165,7 +173,7 @@ func (r *Receiver) handle(ctx context.Context, conn net.Conn) {
 		}
 	}
 
-	r.log.Info("entertainment stream connected", "from", remote)
+	r.log.Info("TV stream connected", netutil.Peer(remote))
 	if r.OnStreamStart != nil {
 		r.OnStreamStart(remote)
 	}
@@ -240,7 +248,7 @@ func (r *Receiver) handle(ctx context.Context, conn net.Conn) {
 			}
 			f, perr := huestream.Parse(buf[:n])
 			if perr != nil {
-				r.log.Warn("entertainment: bad frame", "from", remote, "bytes", n, "err", perr)
+				r.log.Warn("bad TV frame", netutil.Peer(remote), "frame_bytes", n, logging.Err(perr))
 				continue
 			}
 			if r.OnActivity != nil {
@@ -291,8 +299,8 @@ func (r *Receiver) handle(ctx context.Context, conn net.Conn) {
 			firstLogged = true
 			mu.Unlock()
 			if logFirst {
-				r.log.Info("entertainment: first frame decoded", "from", remote,
-					"version", fmt.Sprintf("%d.%d", f.Major, f.Minor),
+				r.log.Info("first TV frame decoded", netutil.Peer(remote),
+					"stream_version", fmt.Sprintf("%d.%d", f.Major, f.Minor),
 					"colorspace", f.ColorSpaceName(), "channels", len(f.Channels),
 					"config_id", f.ConfigID, "sample", sample(f))
 			}
@@ -312,7 +320,7 @@ func (r *Receiver) handle(ctx context.Context, conn net.Conn) {
 			mu.Lock()
 			total, drops, reason := frames, dropped, closeReason
 			mu.Unlock()
-			r.log.Info("entertainment stream closed", "from", remote, "reason", reason, "frames_total", total, "frames_dropped", drops)
+			r.log.Info("TV stream closed", netutil.Peer(remote), "reason", reason, "frames_total", total, "frames_dropped", drops)
 			return
 		case <-t.C:
 			mu.Lock()
@@ -325,7 +333,7 @@ func (r *Receiver) handle(ctx context.Context, conn net.Conn) {
 				r.OnWindowStats(bJump, cJump)
 			}
 			if f != nil && total != prev {
-				r.log.Debug("entertainment stream", "from", remote,
+				r.log.Debug("TV stream", netutil.Peer(remote),
 					"frames_5s", total-prev, "frames_dropped", drops, "channels", len(f.Channels),
 					"colorspace", f.ColorSpaceName(),
 					"bri_min", bMin, "bri_max", bMax, "bri_max_jump", bJump,

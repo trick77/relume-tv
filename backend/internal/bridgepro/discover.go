@@ -63,7 +63,7 @@ func Discover(excludeBridgeID string, iface *net.Interface, log *slog.Logger) ([
 	// on the advertise interface could be missed. The QU bit asks the bridge to
 	// answer unicast, which lands on the client's unicast socket regardless.
 	params.WantUnicastResponse = true
-	params.Logger = netutil.MDNSLogger(log)
+	params.Logger = netutil.MDNSLogger(log.With("area", "mdns"))
 
 	if err := mdns.Query(params); err != nil {
 		return nil, fmt.Errorf("mdns query: %w", err)

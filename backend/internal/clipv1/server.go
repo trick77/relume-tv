@@ -25,6 +25,7 @@ import (
 	"github.com/trick77/relume-tv/internal/netutil"
 	"github.com/trick77/relume-tv/internal/upnp"
 	"github.com/trick77/ship/kit/httpx"
+	"github.com/trick77/ship/kit/logging"
 )
 
 // LightProvider supplies the (already v1-translated) light list of the Hue Bridge Pro
@@ -219,7 +220,7 @@ func (s *Server) lightsV1() map[string]any {
 	}
 	lights, err := lp.LightsV1()
 	if err != nil {
-		s.log.Warn("reading lights from hue bridge pro", "err", err)
+		s.log.Warn("reading lights from hue bridge pro failed", logging.Err(err))
 		return map[string]any{}
 	}
 	return lights
@@ -338,11 +339,11 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 			}
 			s.log.Info("http rx",
 				"method", r.Method,
-				"path", r.URL.Path,
-				"requestURI", r.URL.RequestURI(),
-				"from", r.RemoteAddr,
+				"path", LogPath(r),
+				"uri", maskUsername(r.URL.RequestURI()),
+				netutil.Peer(r.RemoteAddr),
 				"host", r.Host,
-				"user-agent", r.UserAgent(),
+				"user_agent", r.UserAgent(),
 				"body", string(body),
 			)
 		} else if id, ok := lightStateWriteID(r); ok {
@@ -360,7 +361,7 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 			// rollup instead of emitting a line per request.
 			s.recordLightRead(id)
 		} else if s.isTVRequest(r) {
-			s.log.Info("http", "method", r.Method, "path", r.URL.Path, "from", r.RemoteAddr)
+			s.log.Info("http", "method", r.Method, "path", LogPath(r), netutil.Peer(r.RemoteAddr))
 		}
 		// Otherwise: a non-TV LAN device (browser, scanner, other Hue app) probing
 		// the CLIP v1 facade. In non-debug mode these only add noise, so drop them;
@@ -371,10 +372,27 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 			if status == 0 {
 				status = http.StatusOK
 			}
-			s.log.Info("http tx", "method", r.Method, "requestURI", r.URL.RequestURI(), "status", status)
+			s.log.Info("http tx", "method", r.Method, "uri", maskUsername(r.URL.RequestURI()), "status", status)
 		}
 	})
 }
+
+// usernameSegment is the {user} segment of a CLIP v1 path, the TV's credential.
+var usernameSegment = regexp.MustCompile(`^/+api/+[^/?]+`)
+
+// maskUsername hides the {user} segment of a CLIP v1 path or request URI.
+func maskUsername(uri string) string {
+	return usernameSegment.ReplaceAllStringFunc(uri, func(m string) string {
+		i := strings.LastIndexByte(m, '/') + 1
+		if m[i:] == "config" { // GET /api/config carries no username
+			return m
+		}
+		return m[:i] + config.MaskToken(m[i:])
+	})
+}
+
+// LogPath is the request path as the log may show it, without the TV's username.
+func LogPath(r *http.Request) string { return maskUsername(r.URL.Path) }
 
 // lightStateWriteID returns the light ID of a PUT /api/{user}/lights/{id}/state
 // request (the high-frequency Ambilight control write), and whether it matched.
@@ -507,7 +525,7 @@ func (s *Server) flushActivity(window time.Duration) {
 		"group_action_writes", groupWrites,
 		"light_reads", reads,
 		"lights", lights,
-		"window", window.String(),
+		"window", window,
 		"total_hz", round1(totalHz),
 		"per_light_hz", round1(perLightHz),
 	}
@@ -523,7 +541,7 @@ func (s *Server) flushActivity(window time.Duration) {
 	}
 	// Seconds since the last write — surfaces pauses approaching the idle-off.
 	if !lastWrite.IsZero() {
-		attrs = append(attrs, "since_last_write", time.Since(lastWrite).Round(time.Second).String())
+		attrs = append(attrs, "since_last_write", time.Since(lastWrite).Round(time.Second))
 	}
 	// Forwarding health from the Hue Bridge Pro provider (dropped/coalesced frames and
 	// failed writes), if the backend exposes it.
@@ -570,13 +588,13 @@ func (s *Server) handleDescription(w http.ResponseWriter, r *http.Request) {
 	// TV, so on a real run we can confirm the auto-detection (or see exactly which UA to
 	// match if it doesn't fire — the UI fallback button covers a miss meanwhile).
 	isTV := s.isTVRequest(r)
-	s.log.Info("descriptor fetched", "tv_recognized", isTV, "user-agent", r.UserAgent(), "from", r.RemoteAddr)
+	s.log.Info("descriptor fetched", "tv_recognized", isTV, "user_agent", r.UserAgent(), netutil.Peer(r.RemoteAddr))
 	if isTV && s.OnDescriptorFetch != nil {
 		s.OnDescriptorFetch()
 	}
 	xml, err := upnp.Render(s.cfg.Identity, s.advIP, s.httpPort)
 	if err != nil {
-		s.log.ErrorContext(r.Context(), "rendering description.xml", "err", err)
+		s.log.ErrorContext(r.Context(), "rendering description.xml failed", logging.Err(err))
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -600,7 +618,7 @@ func (s *Server) handlePairing(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 2, "/", "body contains invalid json")
 		return
 	}
-	s.log.Info("pairing request", "devicetype", req.DeviceType, "clientkey", req.GenerateClientKey, "from", r.RemoteAddr)
+	s.log.Info("pairing request", "device_type", req.DeviceType, "wants_clientkey", req.GenerateClientKey, netutil.Peer(r.RemoteAddr))
 
 	// Pairing is auto-accepted, but only for the TV — never an arbitrary LAN
 	// device. Non-TV requests get the standard CLIP v1 error 101.
@@ -635,11 +653,11 @@ func (s *Server) handlePairing(w http.ResponseWriter, r *http.Request) {
 		success["clientkey"] = ck
 	}
 	if err := s.cfg.AddAPIUser(user); err != nil {
-		s.log.ErrorContext(r.Context(), "saving paired user", "err", err)
+		s.log.ErrorContext(r.Context(), "saving paired user failed", logging.Err(err))
 		writeError(w, 901, "/", "internal error")
 		return
 	}
-	s.log.Info("tv paired", "username", username, "entertainment", req.GenerateClientKey)
+	s.log.Info("TV paired", "user", config.MaskToken(username), "entertainment", req.GenerateClientKey)
 
 	writeJSON(w, []map[string]any{{"success": success}})
 	if s.OnPair != nil {
@@ -801,7 +819,7 @@ func (s *Server) handleLight(w http.ResponseWriter, r *http.Request) {
 	}
 	lights, err := lp.LightsV1()
 	if err != nil {
-		s.log.Warn("reading lights from hue bridge pro", "err", err)
+		s.log.Warn("reading lights from hue bridge pro failed", logging.Err(err))
 		writeError(w, 901, "/lights/"+id, "hue bridge pro error")
 		return
 	}
@@ -851,13 +869,13 @@ func (s *Server) handleSetLightState(w http.ResponseWriter, r *http.Request) {
 		s.OnRESTControl()
 	}
 	if s.EntertainmentMode && s.stream.noteRESTDriving() {
-		s.log.Info("entertainment mode: TV driving via per-light REST writes — no DTLS stream opened " +
+		s.log.Info("TV driving via per-light REST writes in entertainment mode, no DTLS stream opened " +
 			"(not a fallback; the TV simply isn't streaming entertainment)")
 	}
 	// Optimistic: the provider queues the write and forwards it to the Hue Bridge Pro
 	// asynchronously, so this returns immediately without blocking on the round-trip.
 	if err := lp.SetLightV1(id, state); err != nil {
-		s.log.Warn("setting light", "id", id, "err", err)
+		s.log.Warn("setting light failed", "light_id", id, logging.Err(err))
 		writeError(w, 901, "/lights/"+id+"/state", "hue bridge pro error")
 		return
 	}
@@ -1042,8 +1060,8 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.Unmarshal(body, &g)
 	if s.confirmsEntertainment() {
-		s.log.Info("ENTERTAINMENT group create requested by TV",
-			"type", g.Type, "name", g.Name, "body", string(body))
+		s.log.Info("entertainment group create requested by TV",
+			"group_type", g.Type, "group_name", g.Name, "body", string(body))
 	} else {
 		s.log.Info("group create (not yet persisted)", "body", string(body))
 	}
@@ -1055,7 +1073,7 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	if g.Type == "Entertainment" {
 		if ids, ok := parseGroupLights(body); ok {
 			s.setRequestedMembers(ids)
-			s.log.Info("entertainment group membership: TV requested light subset", "lights", ids)
+			s.log.Info("TV requested light subset for the entertainment group", "light_ids", ids)
 		}
 	}
 	writeJSON(w, []map[string]any{{"success": map[string]any{"id": "1"}}})
@@ -1138,7 +1156,7 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 	if id == "1" {
 		if ids, ok := parseGroupLights(body); ok {
 			s.setRequestedMembers(ids)
-			s.log.Info("entertainment group membership updated: TV changed light subset", "group", id, "lights", ids)
+			s.log.Info("TV changed light subset of the entertainment group", "group", id, "light_ids", ids)
 		}
 	}
 
@@ -1149,7 +1167,7 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 	// fallback is not cleared by unrelated group updates.
 	if s.EntertainmentMode {
 		if active, ok := streamActiveFromBody(body); ok && active && s.stream.tryRecoverFallback() {
-			s.log.Info("control path: REST fallback recovered — re-honoring TV entertainment activation after cooldown")
+			s.log.Info("REST fallback recovered, re-honoring TV entertainment activation after cooldown")
 		}
 	}
 
@@ -1157,8 +1175,8 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 		if active, ok := streamActiveFromBody(body); ok {
 			owner := r.PathValue("user")
 			s.stream.setActive(active, owner)
-			s.log.Info("ENTERTAINMENT stream activation requested by TV",
-				"group", id, "active", active, "owner", owner)
+			s.log.Info("entertainment stream activation requested by TV",
+				"group", id, "active", active, "user", config.MaskToken(owner))
 			// Arm the fallback watchdog on activation (entertainment mode only): if the
 			// TV confirms here but never opens the DTLS stream, relume-tv reverts to
 			// REST-follow. A deactivation cancels any pending watchdog.

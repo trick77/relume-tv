@@ -91,7 +91,7 @@ func (s *Server) routes() http.Handler {
 		assets = web.FS()
 	}
 	if !spa.Built(assets) && s.log != nil {
-		s.log.Warn("web UI not built into this binary; serving a placeholder (build with `make build`)")
+		s.log.Warn("web UI not built into this binary, serving a placeholder (build with `make build`)")
 	}
 	// The UI has no client router and loads app.js/app.css by relative URL: only /
 	// gets the shell, so a nested path is a 404 rather than a shell whose assets

@@ -2,6 +2,7 @@ package clipv1
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -458,6 +459,91 @@ func TestRequestLog_onlyTVTrafficLoggedInNonDebug(t *testing.T) {
 	mustGetUA(t, ts.URL+"/api/abc/lights", tvUserAgent).Body.Close()
 	if !strings.Contains(buf.String(), "msg=http") {
 		t.Fatalf("TV request not logged: %s", buf.String())
+	}
+}
+
+// The username in a CLIP v1 path is the TV's credential, and the web UI shows the log
+// without a login.
+func TestRequestLog_neverShowsTheUsername(t *testing.T) {
+	// Given: a debug server, which logs every request in full
+	s, ts := newTestServer(t)
+	var buf strings.Builder
+	s.log = slog.New(slog.NewTextHandler(&buf, nil))
+	s.Debug = true
+	s.EntertainmentMode = true
+
+	// When: a TV pairs, reads its config and activates the stream
+	username := pairTV(t, ts)
+	mustGet(t, ts.URL+"/api/"+username+"/config").Body.Close()
+	mustPut(t, ts.URL+"/api/"+username+"/groups/1", `{"stream":{"active":true}}`).Body.Close()
+
+	// Then
+	out := buf.String()
+	if strings.Contains(out, username) {
+		t.Fatalf("username in the log:\n%s", out)
+	}
+	for _, want := range []string{"TV paired", "uri=/api/" + username[:4] + "…/config", "stream activation requested"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log misses %q:\n%s", want, out)
+		}
+	}
+}
+
+// failingProvider is a Hue Bridge Pro that answers nothing.
+type failingProvider struct{}
+
+func (failingProvider) LightsV1() (map[string]any, error) { return nil, errors.New("pro unreachable") }
+func (failingProvider) SetLightV1(string, map[string]any) error {
+	return errors.New("pro unreachable")
+}
+
+func TestLog_entertainmentSessionAndProFailures(t *testing.T) {
+	// Given: a paired TV in entertainment mode, and a Pro that fails every call
+	s, ts := newTestServer(t)
+	s.EntertainmentMode = true
+	s.SetLightProvider(failingProvider{})
+	api := ts.URL + "/api/" + pairTV(t, ts)
+	var buf strings.Builder
+	s.log = slog.New(slog.NewTextHandler(&buf, nil))
+
+	for _, step := range []struct {
+		name string
+		do   func()
+		want string
+	}{
+		{"group create", func() {
+			mustPost(t, api+"/groups", `{"lights":["3"],"type":"Entertainment","name":"Zone"}`).Body.Close()
+		}, "group_type=Entertainment group_name=Zone"},
+		{"group update", func() { mustPut(t, api+"/groups/1", `{"lights":["3","4"]}`).Body.Close() }, `light_ids="[3 4]"`},
+		{"light list", func() { mustGet(t, api+"/lights").Body.Close() }, `err="pro unreachable"`},
+		{"single light", func() { mustGet(t, api+"/lights/3").Body.Close() }, `err="pro unreachable"`},
+		{"light write", func() { mustPut(t, api+"/lights/3/state", `{"on":true}`).Body.Close() }, `light_id=3 err="pro unreachable"`},
+		{"rollup", func() { s.flushActivity(30 * time.Second) }, "window=30s"},
+		{"rollup pause", func() { s.recordLightWrite("3"); s.flushActivity(time.Second) }, "since_last_write="},
+		{"stream up", s.MarkDTLSStreamUp, "control_path=entertainment"},
+		{"stream down", s.MarkDTLSStreamDown, "control_path=rest"},
+	} {
+		buf.Reset()
+		step.do()
+		if out := buf.String(); !strings.Contains(out, step.want) {
+			t.Errorf("%s: log = %q, want %q in it", step.name, out, step.want)
+		}
+	}
+}
+
+func TestMaskUsername(t *testing.T) {
+	const user = "0123456789abcdef0123456789abcdef"
+	for in, want := range map[string]string{
+		"/api/" + user:                 "/api/0123…",
+		"/api/" + user + "/lights?x=1": "/api/0123…/lights?x=1",
+		"//api//" + user + "/lights":   "//api//0123…/lights",
+		"/api/config":                  "/api/config",
+		"/api":                         "/api",
+		"/description.xml":             "/description.xml",
+	} {
+		if got := maskUsername(in); got != want {
+			t.Errorf("maskUsername(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

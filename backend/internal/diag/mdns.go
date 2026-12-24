@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/trick77/ship/kit/logging"
+
 	"github.com/trick77/relume-tv/internal/netutil"
 )
 
@@ -39,14 +41,14 @@ func (o *MDNSObserver) Run(ctx context.Context) error {
 	}
 	iface, ierr := netutil.InterfaceForIP(o.advIP)
 	if ierr != nil {
-		o.log.Warn("mdns: interface for advertise IP not found, using default", "err", ierr)
+		o.log.Warn("interface for advertise IP not found, using default", logging.Err(ierr))
 	}
 	conn, err := net.ListenMulticastUDP("udp4", iface, addr)
 	if err != nil {
 		return fmt.Errorf("mdns listen: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
-	o.log.Info("mdns observer started (listening for _hue._tcp queries)")
+	o.log.Info("mDNS observer up (listening for _hue._tcp queries)")
 
 	buf := make([]byte, 65536)
 	for {
@@ -77,7 +79,7 @@ func (o *MDNSObserver) inspect(src *net.UDPAddr, msg []byte) {
 		return
 	}
 	for _, name := range names {
-		o.log.Info("mdns: query", "from", src.IP.String(), "name", name)
+		o.log.Info("mDNS query", "ip", src.IP.String(), "query", name)
 	}
 }
 

@@ -34,7 +34,8 @@ func TestLogHandler_Attrs(t *testing.T) {
 		want string
 	}{
 		{[]any{"failures", 3, "ok", true}, "failures=3 ok=true"},
-		{[]any{"last_err", "i/o timeout"}, `last_err="i/o timeout"`},
+		{[]any{"err", "i/o timeout"}, `err="i/o timeout"`},
+		{[]any{"", slog.GroupValue(slog.String("ip", "192.0.2.1"), slog.Int("n", 1)), slog.Attr{}, "ok", true}, "ip=192.0.2.1 n=1 ok=true"},
 	} {
 		h := NewHub(8)
 		lh := NewLogHandler(slog.NewTextHandler(io.Discard, nil), h)

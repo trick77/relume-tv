@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/mdns"
+	"github.com/trick77/ship/kit/logging"
+
 	"github.com/trick77/relume-tv/internal/config"
 	"github.com/trick77/relume-tv/internal/netutil"
 )
@@ -58,7 +60,7 @@ func (a *Announcer) Run(ctx context.Context) error {
 
 	var iface *net.Interface
 	if i, err := netutil.InterfaceForIP(a.advIP); err != nil {
-		a.log.Warn("mdns: interface for advertise IP not found, using all", "err", err)
+		a.log.Warn("interface for advertise IP not found, using all", logging.Err(err))
 	} else {
 		iface = i
 	}
@@ -84,8 +86,8 @@ func (a *Announcer) Run(ctx context.Context) error {
 	// multicast an mDNS "goodbye" (records with TTL 0) which would otherwise
 	// evict relume-tv from the TV's cache.
 	_ = server
-	a.log.Info("mdns: announced as hue bridge",
-		"instance", spec.instance, "host", spec.host+"."+spec.domain, "ip", a.advIP, "port", a.port, "bridgeid", a.id.BridgeID())
+	a.log.Info("mDNS announced as hue bridge",
+		"instance", spec.instance, "host", spec.host+"."+spec.domain, "advertise_ip", a.advIP, "http_port", a.port, "bridge_id", a.id.BridgeID())
 
 	// Register exactly once and keep the responder alive; hashicorp/mdns answers
 	// the TV's active _hue._tcp queries from here on.
@@ -100,7 +102,7 @@ func (a *Announcer) Run(ctx context.Context) error {
 		// The startup discovery burst is handled by the SSDP responder. mDNS needs
 		// no burst: the TV queries actively, and a real re-announce here would only
 		// emit harmful goodbye packets (see above).
-		a.log.Info("mdns: registered once; discovery burst handled via SSDP (no mDNS goodbye)")
+		a.log.Info("mDNS registered once, discovery burst handled via SSDP (no mDNS goodbye)")
 	}
 	<-ctx.Done()
 	return ctx.Err()

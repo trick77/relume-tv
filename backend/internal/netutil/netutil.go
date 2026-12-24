@@ -3,11 +3,14 @@
 package netutil
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
 	"net"
 	"strings"
+
+	"github.com/trick77/ship/kit/logging"
 )
 
 // InterfaceForIP returns the multicast-capable, up interface that carries the
@@ -83,6 +86,16 @@ func isVirtualName(name string) bool {
 	return false
 }
 
+// Peer is the log attrs of a remote "ip:port": ip and src_port, inlined. An address
+// of another shape is kept whole as peer.
+func Peer(addr string) slog.Attr {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return slog.String("peer", addr)
+	}
+	return slog.Group("", "ip", host, "src_port", port)
+}
+
 // MDNSLogger adapts hashicorp/mdns's *log.Logger sink (server and client) onto
 // our slog.Logger. Without it the library writes to Go's default logger, i.e.
 // raw stderr lines outside the structured log.
@@ -107,9 +120,9 @@ func (w mdnsLogFilter) Write(p []byte) (int, error) {
 	switch {
 	case strings.Contains(line, "Closing client"):
 	case strings.Contains(line, "Failed to bind"):
-		w.log.Warn(line)
+		w.log.Warn("mdns library could not bind", logging.Err(errors.New(line)))
 	default:
-		w.log.Debug(line)
+		w.log.Debug("mdns library", "line", line)
 	}
 	return len(p), nil
 }

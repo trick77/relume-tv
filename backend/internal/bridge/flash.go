@@ -3,6 +3,8 @@ package bridge
 import (
 	"log/slog"
 
+	"github.com/trick77/ship/kit/logging"
+
 	"github.com/trick77/relume-tv/internal/translate"
 )
 
@@ -18,7 +20,7 @@ import (
 func TurnOffControlled(client proClient, log *slog.Logger, reason string, targetUUIDs []string) {
 	if len(targetUUIDs) == 0 {
 		if log != nil {
-			log.Info(reason + ": no controlled Ambilight lights known yet — skipping (not touching other lights)")
+			log.Info("no controlled Ambilight lights known yet, turning none off", "reason", reason)
 		}
 		return
 	}
@@ -26,7 +28,7 @@ func TurnOffControlled(client proClient, log *slog.Logger, reason string, target
 	off := translate.StateV1ToV2(map[string]any{"on": false})
 	for _, uuid := range targetUUIDs {
 		if err := client.SetLight(uuid, off); err != nil && log != nil {
-			log.Warn(reason+": turning light off", "uuid", uuid, "err", err)
+			log.Warn("turning light off failed", "reason", reason, "light_uuid", uuid, logging.Err(err))
 		}
 	}
 }
