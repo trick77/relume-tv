@@ -2,10 +2,14 @@ package webui
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/trick77/ship/kit/logging"
 )
 
 func TestLogHandler_TeesIntoHub(t *testing.T) {
@@ -25,6 +29,30 @@ func TestLogHandler_TeesIntoHub(t *testing.T) {
 	}
 	if evs[1].Msg != "scoped" || evs[1].Level != "WARN" || evs[1].Attrs != "comp=x" {
 		t.Fatalf("ev1 = %+v", evs[1])
+	}
+}
+
+// The live tail has no login: a secret in the message, a value, an error, a group or a
+// With attr must not reach it.
+func TestLogHandler_MasksSecrets(t *testing.T) {
+	const secret = "hunter2"
+	h := NewHub(8)
+	log := slog.New(NewLogHandler(slog.NewTextHandler(io.Discard, nil), h))
+
+	log.With("with", "Bearer "+secret).Info("get http://u:"+secret+"@pro/clip",
+		"text", "Bearer "+secret,
+		"err", errors.New("dial http://u:"+secret+"@pro/clip"),
+		slog.Group("g", "auth", "Bearer "+secret))
+
+	evs := h.Events()
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v, want one", evs)
+	}
+	if strings.Contains(evs[0].Msg+evs[0].Attrs, secret) {
+		t.Errorf("the secret reached the live tail: %+v", evs[0])
+	}
+	if !strings.Contains(evs[0].Msg, logging.Redacted) || strings.Count(evs[0].Attrs, logging.Redacted) != 4 {
+		t.Errorf("event = %+v, want the message and four values masked", evs[0])
 	}
 }
 
