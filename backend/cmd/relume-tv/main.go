@@ -643,9 +643,8 @@ func runServe(opts serveOptions) error {
 		}()
 	}
 
-	log.Info("started", "addr", httpSrv.Addr)
-	// Serve blocks until SIGINT/SIGTERM or ctx ends, then drains for up to 5s.
-	err = tvServeError(httpx.Serve(ctx, httpSrv, 5*time.Second), log)
+	// Blocks until SIGINT/SIGTERM or ctx ends, then drains for up to 5s.
+	err = serveTV(ctx, httpSrv, log)
 	cancel()
 	if err != nil {
 		err = fmt.Errorf("http: %w", err)
@@ -1013,6 +1012,13 @@ func hostname() string {
 		return "host"
 	}
 	return h
+}
+
+// serveTV runs the TV server and logs "started" once its port is bound.
+func serveTV(ctx context.Context, srv *http.Server, log *slog.Logger) error {
+	return tvServeError(httpx.ServeReady(ctx, srv, 5*time.Second, func(net.Addr) {
+		log.Info("started", "addr", srv.Addr)
+	}), log)
 }
 
 // tvServeError keeps a drain that outlived its budget from aborting the shutdown: a
