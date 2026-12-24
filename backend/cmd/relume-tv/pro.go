@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/trick77/ship/kit/logging"
 	"github.com/trick77/ship/kit/run"
 
 	"github.com/trick77/relume-tv/internal/bridge"
@@ -89,7 +90,7 @@ func selectProForPairing(discover func() ([]bridgepro.DiscoveredBridge, error), 
 			// The bridge didn't advertise modelid over mDNS — confirm over HTTP.
 			m, merr := fetchModel(b.InternalIPAddress)
 			if merr != nil {
-				log.Warn("hue bridge pro selection: could not read modelid (bridge unreachable?)", "host", b.InternalIPAddress, "err", merr)
+				log.Warn("could not read modelid of a discovered bridge (unreachable?)", "host", b.InternalIPAddress, logging.Err(merr))
 				continue
 			}
 			mid = m
@@ -100,7 +101,7 @@ func selectProForPairing(discover func() ([]bridgepro.DiscoveredBridge, error), 
 		}
 		// Loud, with the ACTUAL modelid: if ModelHueBridgePro is ever wrong, this is the
 		// breadcrumb that explains why every Pro is being rejected.
-		log.Warn("hue bridge pro selection: discovered bridge is not a Hue Bridge Pro", "host", b.InternalIPAddress, "modelid", mid, "want", bridgepro.ModelHueBridgePro)
+		log.Warn("discovered bridge is not a Hue Bridge Pro", "host", b.InternalIPAddress, "model_id", mid, "want_model_id", bridgepro.ModelHueBridgePro)
 		seen = append(seen, mid)
 	}
 	if anyResponded {
@@ -258,7 +259,7 @@ func (w *proWatcher) tick() (reconnected bool) {
 	// log and back off WITHOUT touching the pairing. Only a genuinely unreachable Pro
 	// (or any non-queue/non-domain error) proceeds to re-discover.
 	if errors.Is(err, bridgepro.ErrQueueFull) || errors.Is(err, bridgepro.ErrDomain) {
-		w.log.Warn("hue bridge pro busy (command queue full) — not re-discovering; backing off", "", pro, "err", err)
+		w.log.Warn("hue bridge pro busy (command queue full), not re-discovering, backing off", "", pro, logging.Err(err))
 		w.reportReachable(true) // reachable, just busy
 		return false
 	}
@@ -268,9 +269,9 @@ func (w *proWatcher) tick() (reconnected bool) {
 	// alarming "turn it back on" guidance would mislead the user into powering the Pro
 	// back on too early, before the TV has paired with relume-tv, breaking the flow.
 	// Suppress them to Debug until the setup is committed; the wizard narrates the steps.
-	w.retryLog("hue bridge pro not reachable — is it turned off? "+
+	w.retryLog("hue bridge pro not reachable, is it turned off? "+
 		"Turn it back on (or check its power/network cable); "+
-		"relume-tv can't control the lights until it is back. Retrying.", "", pro, "err", err)
+		"relume-tv can't control the lights until it is back. Retrying.", "", pro, logging.Err(err))
 
 	// Throttle mDNS re-discovery: the health check above already proves the stored host
 	// is down and reports it; a power-cycled Pro usually returns at the same IP (caught by
@@ -286,9 +287,9 @@ func (w *proWatcher) tick() (reconnected bool) {
 	host, discoveryID, derr := resolveProHost(pro.DiscoveryID, w.discover)
 	if derr != nil || host == "" {
 		if pro.DiscoveryID != "" {
-			w.retryLog("hue bridge pro reconnect: stored bridge not found via discovery; will retry", "discoveryId", pro.DiscoveryID, "err", derr)
+			w.retryLog("stored hue bridge pro not found via discovery, will retry", "discovery_id", pro.DiscoveryID, logging.Err(derr))
 		} else {
-			w.retryLog("hue bridge pro reconnect: not found via discovery; will retry", "err", derr)
+			w.retryLog("hue bridge pro not found via discovery, will retry", logging.Err(derr))
 		}
 		w.reportReachable(false)
 		return false
@@ -298,7 +299,7 @@ func (w *proWatcher) tick() (reconnected bool) {
 	if !w.skipTLS && !pro.SkipTLSVerify {
 		fp, ferr := w.fetchFingerprint(host)
 		if ferr != nil {
-			w.retryLog("hue bridge pro reconnect: cert fetch failed; will retry", "host", host, "err", ferr)
+			w.retryLog("fetching the hue bridge pro certificate failed, will retry", "host", host, logging.Err(ferr))
 			w.reportReachable(false)
 			return false
 		}
@@ -312,12 +313,12 @@ func (w *proWatcher) tick() (reconnected bool) {
 		updated.DiscoveryID = discoveryID
 	}
 	if verr := w.healthCheck(updated); verr != nil {
-		w.retryLog("hue bridge pro reconnect: still unreachable", "host", host, "err", verr)
+		w.retryLog("rediscovered hue bridge pro still unreachable", "host", host, logging.Err(verr))
 		w.reportReachable(false)
 		return false
 	}
 	if serr := w.cfg.SetPro(updated); serr != nil {
-		w.log.Error("persisting reconnected hue bridge pro", "err", serr)
+		w.log.Error("persisting reconnected hue bridge pro failed", logging.Err(serr))
 		w.reportReachable(false)
 		return false
 	}

@@ -1,11 +1,45 @@
 package config
 
 import (
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestBridgePro_logsIdentityButNoKeys(t *testing.T) {
+	var buf strings.Builder
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+
+	log.Info("paired", "", &BridgePro{Host: "192.0.2.5", AppKey: "secret-app", ClientKey: "secret-client", Name: "Home", BridgeID: "ABC"})
+	out := buf.String()
+	if !strings.Contains(out, "pro_name=Home pro_id=ABC host=192.0.2.5") {
+		t.Errorf("line = %s", out)
+	}
+	if strings.Contains(out, "secret") {
+		t.Errorf("key in the log: %s", out)
+	}
+
+	buf.Reset()
+	log.Info("unpaired", "", (*BridgePro)(nil))
+	if out := buf.String(); !strings.Contains(out, "pro=<none>") {
+		t.Errorf("unpaired line = %s", out)
+	}
+}
+
+func TestMaskToken(t *testing.T) {
+	for in, want := range map[string]string{
+		"0123456789abcdef0123456789abcdef": "0123…",
+		"short":                            "…",
+		"":                                 "…",
+	} {
+		if got := MaskToken(in); got != want {
+			t.Errorf("MaskToken(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
 
 func TestIdentity_Derivations(t *testing.T) {
 	// Given

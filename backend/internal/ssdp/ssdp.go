@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/trick77/ship/kit/logging"
+
 	"github.com/trick77/relume-tv/internal/config"
 	"github.com/trick77/relume-tv/internal/netutil"
 	"github.com/trick77/relume-tv/internal/upnp"
@@ -54,9 +56,9 @@ func (r *Responder) Run(ctx context.Context) error {
 	// which is not necessarily on the TV's network.
 	iface, err := netutil.InterfaceForIP(r.advIP)
 	if err != nil {
-		r.log.Warn("ssdp: interface for advertise IP not found, using default", "advIP", r.advIP, "err", err)
+		r.log.Warn("interface for advertise IP not found, using default", "advertise_ip", r.advIP, logging.Err(err))
 	} else {
-		r.log.Info("ssdp: multicast interface selected", "iface", iface.Name, "advIP", r.advIP)
+		r.log.Info("multicast interface selected", "iface", iface.Name, "advertise_ip", r.advIP)
 	}
 
 	conn, err := net.ListenMulticastUDP("udp4", iface, group)
@@ -71,7 +73,7 @@ func (r *Responder) Run(ctx context.Context) error {
 		go r.notifyBurst(ctx, conn, group)
 	}
 
-	r.log.Info("ssdp responder started", "advertise", r.advIP, "httpPort", r.httpPort)
+	r.log.Info("SSDP responder up", "advertise_ip", r.advIP, "http_port", r.httpPort)
 
 	buf := make([]byte, 2048)
 	for {
@@ -87,7 +89,7 @@ func (r *Responder) Run(ctx context.Context) error {
 			if errors.As(err, &ne) && ne.Timeout() {
 				continue
 			}
-			r.log.Warn("ssdp read", "err", err)
+			r.log.Warn("SSDP read failed", logging.Err(err))
 			continue
 		}
 		r.handle(conn, src, buf[:n])
@@ -104,15 +106,15 @@ func (r *Responder) logDatagram(src *net.UDPAddr, msg string) {
 		firstLine = firstLine[:i]
 	}
 	h := parseHeaders(msg)
-	r.log.Info("ssdp rx",
-		"from", src.String(),
+	r.log.Info("SSDP datagram received",
+		netutil.Peer(src.String()),
 		"line", firstLine,
 		"st", h["ST"],
 		"man", h["MAN"],
 		"nt", h["NT"],
 		"nts", h["NTS"],
 		"server", h["SERVER"],
-		"user-agent", h["USER-AGENT"],
+		"user_agent", h["USER-AGENT"],
 		"location", h["LOCATION"],
 	)
 }
@@ -152,27 +154,27 @@ func (r *Responder) handle(conn *net.UDPConn, src *net.UDPAddr, data []byte) {
 	responses := r.searchResponses(h["ST"])
 	if len(responses) == 0 {
 		if r.Debug {
-			r.log.Info("ssdp: M-SEARCH ignored (foreign ST)", "from", src.String(), "st", h["ST"])
+			r.log.Info("M-SEARCH ignored (foreign ST)", netutil.Peer(src.String()), "st", h["ST"])
 		}
 		return
 	}
 	if r.Debug {
-		r.log.Info("ssdp: M-SEARCH answered", "to", src.String(), "st", h["ST"])
+		r.log.Info("M-SEARCH answered", netutil.Peer(src.String()), "st", h["ST"])
 	}
 	for _, resp := range responses {
 		if _, err := conn.WriteToUDP([]byte(resp), src); err != nil {
-			r.log.Warn("ssdp respond", "err", err, "to", src.String())
+			r.log.Warn("SSDP response failed", logging.Err(err), netutil.Peer(src.String()))
 			return
 		}
 		if r.Debug {
 			h := parseHeaders(resp)
-			r.log.Info("ssdp tx",
-				"to", src.String(),
+			r.log.Info("SSDP datagram sent",
+				netutil.Peer(src.String()),
 				"kind", "search-response",
 				"st", h["ST"],
 				"usn", h["USN"],
 				"location", h["LOCATION"],
-				"cache-control", h["CACHE-CONTROL"],
+				"cache_control", h["CACHE-CONTROL"],
 			)
 		}
 	}
@@ -249,14 +251,14 @@ func (r *Responder) notifyBurst(ctx context.Context, conn *net.UDPConn, group *n
 	if interval <= 0 {
 		interval = time.Second
 	}
-	r.log.Info("ssdp: discovery burst started", "duration", r.BurstDuration, "interval", interval)
+	r.log.Info("discovery burst started", "duration", r.BurstDuration, "interval", interval)
 	runBurst(ctx, interval, r.BurstDuration, func() {
 		r.sendNotify(conn, group)
 		if r.Debug {
-			r.log.Info("ssdp: discovery burst notify sent")
+			r.log.Info("discovery burst notify sent")
 		}
 	})
-	r.log.Info("ssdp: discovery burst finished")
+	r.log.Info("discovery burst finished")
 }
 
 func runBurst(ctx context.Context, interval, duration time.Duration, send func()) {
@@ -287,18 +289,18 @@ func runBurst(ctx context.Context, interval, duration time.Duration, send func()
 func (r *Responder) sendNotify(conn *net.UDPConn, group *net.UDPAddr) {
 	for _, msg := range r.notifyMessages() {
 		if _, err := conn.WriteToUDP([]byte(msg), group); err != nil {
-			r.log.Warn("ssdp notify", "err", err)
+			r.log.Warn("SSDP notify failed", logging.Err(err))
 			return
 		}
 		if r.Debug {
 			h := parseHeaders(msg)
-			r.log.Info("ssdp tx",
+			r.log.Info("SSDP datagram sent",
 				"to", group.String(),
 				"kind", "notify",
 				"nt", h["NT"],
 				"usn", h["USN"],
 				"location", h["LOCATION"],
-				"cache-control", h["CACHE-CONTROL"],
+				"cache_control", h["CACHE-CONTROL"],
 			)
 		}
 	}

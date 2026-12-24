@@ -96,7 +96,7 @@ func (a *activityTracker) recordWriteTime() {
 	a.mu.Unlock()
 	if gapTrace && !prev.IsZero() {
 		if gap := now.Sub(prev); gap >= idleGapLogFloor {
-			a.log.Info("ambilight write gap", "gap", gap.Round(time.Millisecond).String())
+			a.log.Info("ambilight write gap", "gap", gap.Round(time.Millisecond))
 		}
 	}
 }
@@ -322,8 +322,8 @@ func (s *streamState) armWatchdog(entertainment bool, log *slog.Logger) {
 	}
 	s.gen++
 	g := s.gen
-	log.Info("entertainment: activation confirmed, awaiting TV DTLS stream on :2100",
-		"fallback_in", s.fallbackTimeout.String())
+	log.Info("entertainment activation confirmed, awaiting TV DTLS stream on :2100",
+		"fallback_in", s.fallbackTimeout)
 	s.watchdog = time.AfterFunc(s.fallbackTimeout, func() { s.watchdogFired(g, log) })
 }
 
@@ -360,7 +360,7 @@ func (s *streamState) markStreamUp(log *slog.Logger) {
 	// Edge-triggered: log the path switch only on the actual REST→entertainment
 	// transition, not on a redundant stream-up for an already-up stream.
 	if !was {
-		log.Info("control path → entertainment: TV DTLS stream up, streaming to the hue bridge pro")
+		log.Info("TV DTLS stream up, streaming to the hue bridge pro", "control_path", "entertainment")
 	}
 }
 
@@ -374,7 +374,7 @@ func (s *streamState) markStreamDown(log *slog.Logger) {
 	s.restNoticed = false
 	s.mu.Unlock()
 	if was {
-		log.Info("control path → REST-follow: TV DTLS stream closed")
+		log.Info("TV DTLS stream closed", "control_path", "rest")
 	}
 }
 
@@ -397,7 +397,7 @@ func (s *streamState) watchdogFired(gen uint64, log *slog.Logger) {
 	s.restNoticed = false
 	timeout := s.fallbackTimeout
 	s.mu.Unlock()
-	log.Warn("control path → REST-follow (fallback): TV did NOT open the DTLS stream in time "+
+	log.Warn("TV did not open the DTLS stream in time, falling back to REST-follow "+
 		"(re-acking activation as inactive so the TV resumes per-light PUTs)",
-		"timeout", timeout.String())
+		"control_path", "rest", "timeout", timeout)
 }

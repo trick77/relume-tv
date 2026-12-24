@@ -2,6 +2,8 @@ package bridge
 
 import (
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -364,6 +366,26 @@ func TestLightsV1_servesLastKnownListWhenRefreshFails(t *testing.T) {
 	}
 	if _, ok := p.CachedLightsV1(); !ok {
 		t.Error("CachedLightsV1 should report the last known list")
+	}
+}
+
+func TestProviderFailures_areLoggedWithTheError(t *testing.T) {
+	var buf strings.Builder
+	c := &lightsClient{err: errors.New("pro unreachable")}
+	p := newTestProvider(c)
+	p.log = slog.New(slog.NewTextHandler(&buf, nil))
+	p.cached = map[string]any{"1": nil}
+	p.refresh = make(chan struct{})
+
+	p.fetch()
+	if out := buf.String(); !strings.Contains(out, "last known list") || !strings.Contains(out, `err="pro unreachable"`) {
+		t.Errorf("stale list line = %s", out)
+	}
+	buf.Reset()
+	p.recordForwardErr(errors.New("queue full"))
+	p.recordForwardErr(errors.New("queue full")) // within the interval: counted, not logged
+	if out := buf.String(); strings.Count(out, "\n") != 1 || !strings.Contains(out, `failures=1 err="queue full"`) {
+		t.Errorf("forward failure lines = %s", out)
 	}
 }
 

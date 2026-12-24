@@ -48,12 +48,24 @@ func (l *logHandler) WithGroup(name string) slog.Handler {
 }
 
 // formatAttrs renders the handler's accumulated attrs followed by the record's
-// attrs as a single logfmt string (e.g. `failures=3 last_err="i/o timeout"`),
+// attrs as a single logfmt string (e.g. `failures=3 err="i/o timeout"`),
 // preserving the order in which they were passed to the log call.
 func (l *logHandler) formatAttrs(rec slog.Record) string {
 	var b strings.Builder
-	write := func(a slog.Attr) bool {
+	var write func(a slog.Attr) bool
+	write = func(a slog.Attr) bool {
 		a.Value = a.Value.Resolve()
+		// As slog's own handlers: an empty attr (a nil error) is dropped, a group
+		// without a key inlined.
+		if a.Equal(slog.Attr{}) {
+			return true
+		}
+		if a.Key == "" && a.Value.Kind() == slog.KindGroup {
+			for _, m := range a.Value.Group() {
+				write(m)
+			}
+			return true
+		}
 		if b.Len() > 0 {
 			b.WriteByte(' ')
 		}

@@ -4,6 +4,8 @@ import (
 	"log/slog"
 	"sync"
 
+	"github.com/trick77/ship/kit/logging"
+
 	"github.com/trick77/relume-tv/internal/config"
 )
 
@@ -25,7 +27,7 @@ const (
 )
 
 // setupTitles are the short, headless-log titles per step, so a -headless run logs
-// each transition as "setup step N/6: <title>" with no web UI.
+// each transition ("setup step", its number and title) with no web UI.
 var setupTitles = map[int]string{
 	stepPairPro:     "pair the Hue Bridge Pro",
 	stepRebootTV:    "reboot your TV",
@@ -211,7 +213,7 @@ func (s *setupStatus) recompute() {
 			// discovery power cycle is unnecessary: steps 3 and 4 follow in this pass.
 			if tvPaired {
 				s.powerCycleSkipped = true
-				s.log.Info("setup: a TV is already paired, skipping the Hue Bridge Pro power cycle")
+				s.log.Info("a TV is already paired, skipping the Hue Bridge Pro power cycle")
 				next = stepRebootTV
 			} else if s.everReachable && !s.proReachable {
 				next = stepRebootTV
@@ -242,11 +244,11 @@ func (s *setupStatus) recompute() {
 		}
 		s.step = next
 		if next == stepDone {
-			s.log.Info("setup complete — TV data flowing, persisting config")
+			s.log.Info("setup complete, TV data flowing, persisting config")
 			s.doCommit()
 			return
 		}
-		s.log.Info("setup step", "step", next, "of", setupSteps, "do", setupTitles[next])
+		s.log.Info("setup step", "step", next, "steps", setupSteps, "todo", setupTitles[next])
 	}
 }
 
@@ -262,7 +264,7 @@ func (s *setupStatus) doCommit() {
 		return
 	}
 	if err := s.commit(); err != nil {
-		s.log.Error("persisting config at setup completion", "err", err)
+		s.log.Error("persisting config at setup completion failed", logging.Err(err))
 		return
 	}
 	s.log.Info("config saved")

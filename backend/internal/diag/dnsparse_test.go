@@ -105,7 +105,7 @@ func loggedNames(t *testing.T, buf *bytes.Buffer) []string {
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
 			t.Fatalf("log line is not JSON: %q", line)
 		}
-		if n, ok := rec["name"].(string); ok {
+		if n, ok := rec["query"].(string); ok {
 			out = append(out, n)
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -243,6 +244,49 @@ func TestReceiver_slowSinkDropsFramesWithoutBlocking(t *testing.T) {
 
 	if got := delivered.Load(); got == 0 || got >= sent {
 		t.Fatalf("delivered %d of %d, want some but not all", got, sent)
+	}
+}
+
+func TestReceiver_pskMasksTheIdentityInLogAndError(t *testing.T) {
+	const known, unknown = "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+	var buf strings.Builder
+	r := NewReceiver("127.0.0.1", func(id string) ([]byte, bool) { return []byte("key"), id == known },
+		slog.New(slog.NewTextHandler(&buf, nil)))
+
+	key, err := r.psk([]byte(known))
+	if err != nil || string(key) != "key" {
+		t.Fatalf("psk(known) = %q, %v", key, err)
+	}
+	_, err = r.psk([]byte(unknown))
+	if err == nil || strings.Contains(err.Error(), unknown) {
+		t.Fatalf("psk(unknown) error = %v, want one without the identity", err)
+	}
+	out := buf.String()
+	if strings.Contains(out, known) || strings.Contains(out, unknown) {
+		t.Fatalf("identity in the log:\n%s", out)
+	}
+	if !strings.Contains(out, "user=0123…") || !strings.Contains(out, "user=fedc…") {
+		t.Fatalf("masked identities missing:\n%s", out)
+	}
+}
+
+func TestReceiver_badFrameIsLoggedAndSkipped(t *testing.T) {
+	var buf strings.Builder // read only after handle, and with it the reader, returned
+	r := &Receiver{log: slog.New(slog.NewTextHandler(&buf, nil))}
+	client, server := net.Pipe()
+	handleDone := make(chan struct{})
+	go func() { r.handle(context.Background(), server); close(handleDone) }()
+
+	for _, b := range [][]byte{[]byte("garbage"), v1FrameLightsSixEleven()} {
+		if _, err := client.Write(b); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	client.Close()
+	waittest.Done(t, "handle returned", handleDone)
+
+	if out := buf.String(); !strings.Contains(out, "frame_bytes=7") || !strings.Contains(out, "frames_total=1") {
+		t.Fatalf("log = %s, want the bad frame and one good one", out)
 	}
 }
 

@@ -255,8 +255,8 @@ func tvHandler(clip http.Handler, log *slog.Logger) http.Handler {
 	mux.Handle("/", clip)
 	// AccessLog outermost, so a recovered panic's 500 carries the request id.
 	return httpx.Chain(mux,
-		httpx.AccessLog(log, httpx.AccessLogOptions{Skip: skipTVTraffic}),
-		httpx.Recover(log),
+		httpx.AccessLog(log, httpx.AccessLogOptions{Skip: skipTVTraffic, Path: clipv1.LogPath}),
+		httpx.RecoverWith(log, httpx.RecoverOptions{Path: clipv1.LogPath}),
 	)
 }
 
@@ -280,12 +280,21 @@ func serveContext() (context.Context, context.CancelFunc) {
 	}
 }
 
+// setupLogging installs the service's log format at a level (empty = info).
+func setupLogging(level string) (*slog.Logger, error) {
+	return logging.Setup(logging.Options{Level: level, LevelVar: "-log-level", Format: logging.ECS, Service: "relume-tv"})
+}
+
 func runServe(opts serveOptions) error {
+	// First at the default level, so a bad flag is reported in the same format.
+	if _, err := setupLogging(""); err != nil {
+		return err
+	}
 	sc, err := deriveServeConfig(opts)
 	if err != nil {
 		return err
 	}
-	log, err := logging.Setup(logging.Options{Level: opts.logLevel, LevelVar: "-log-level"})
+	log, err := setupLogging(opts.logLevel)
 	if err != nil {
 		return err
 	}
@@ -325,18 +334,18 @@ func runServe(opts serveOptions) error {
 	// announcers resolve it themselves. nil = system default.
 	iface, ierr := netutil.InterfaceForIP(ip)
 	if ierr != nil {
-		log.Warn("interface for advertise IP not found, discovery uses the system default", "err", ierr)
+		log.Warn("interface for advertise IP not found, discovery uses the system default", logging.Err(ierr))
 	}
-	log.Info("relume-tv", "version", version.String())
-	log.Info("identity", "serial", cfg.Identity.Serial, "bridgeid", cfg.Identity.BridgeID(), "advertise", ip)
+	log.Info("starting", "version", version.String())
+	log.Info("identity", "serial", cfg.Identity.Serial, "bridge_id", cfg.Identity.BridgeID(), "advertise_ip", ip)
 	// Dump the saved state on startup (no secrets): which Hue Bridge Pro is paired and
 	// which TVs are already paired. An already-paired TV explains an "instant"
 	// re-pairing — POST /api then returns the stored user without the 5s delay.
 	log.Info("saved config",
-		"path", opts.configPath,
-		"", pro, // LogValue inlines name/id/host (no "pro." prefix), or pro=<none> when unpaired
+		"config_path", opts.configPath,
+		"", pro, // LogValue inlines pro_name/pro_id/host, or pro=<none> when unpaired
 		"tv_paired", len(cfg.PairedDeviceTypes()),
-		"tv_devicetypes", cfg.PairedDeviceTypes(),
+		"tv_device_types", cfg.PairedDeviceTypes(),
 	)
 
 	// mode selects the control path (validated in deriveServeConfig). Entertainment
@@ -345,7 +354,7 @@ func runServe(opts serveOptions) error {
 	// watchdog reverts to REST. REST keeps the proven per-light REST-follow behavior.
 	entertainmentMode := sc.entertainmentMode
 
-	clip := clipv1.New(cfg, ip, opts.httpPort, log)
+	clip := clipv1.New(cfg, ip, opts.httpPort, log.With("area", "clipv1"))
 	clip.Debug = opts.debug
 	clip.TVIP = opts.tvIP
 	clip.EntertainmentMode = entertainmentMode
@@ -359,7 +368,7 @@ func runServe(opts serveOptions) error {
 	// was sized in deriveServeConfig to exceed the idle-off timeout.
 	window := sc.controlledWindow
 	if sc.windowRaised {
-		log.Info("controlled-light-window raised to exceed idle-off-timeout", "window", window.String())
+		log.Info("controlled-light-window raised to exceed idle-off-timeout", "window", window)
 	}
 	controlled := bridge.NewControlledSet(window)
 	clip.ControlledLights = controlled.Current
@@ -399,7 +408,7 @@ func runServe(opts serveOptions) error {
 	// one-shot config Commit() when the first TV data flows (step 6). active() reuses the
 	// same windowed "TV driving lights right now" signal the UI shows. Always created so
 	// uiSource can read it; on a committed install it starts at stepDone (dashboard).
-	setup := newSetupStatus(cfg, func() bool { return len(liveColors.DrivenV1IDs()) > 0 }, cfg.Commit, log)
+	setup := newSetupStatus(cfg, func() bool { return len(liveColors.DrivenV1IDs()) > 0 }, cfg.Commit, log.With("area", "setup"))
 	// The TV re-fetches /description.xml after a reboot — the step-2 signal. Wired in both
 	// UI and headless modes (markTVDescriptorSeen only latches while step 2 is active).
 	clip.OnDescriptorFetch = setup.markTVDescriptorSeen
@@ -413,14 +422,14 @@ func runServe(opts serveOptions) error {
 	}
 	var responder *ssdp.Responder
 	if opts.disableSSDP {
-		log.Info("ssdp: disabled (mDNS-only mode)")
+		log.Info("SSDP disabled (mDNS-only mode)", "area", "ssdp")
 	} else {
-		responder = ssdp.New(cfg.Identity, ip, opts.httpPort, log)
+		responder = ssdp.New(cfg.Identity, ip, opts.httpPort, log.With("area", "ssdp"))
 		responder.Debug = opts.debug
 		responder.BurstDuration = opts.discoveryBurstDuration
 		responder.BurstInterval = opts.discoveryBurstInterval
 	}
-	announcer := mdns.New(cfg.Identity, ip, opts.httpPort, log)
+	announcer := mdns.New(cfg.Identity, ip, opts.httpPort, log.With("area", "mdns"))
 	announcer.BurstDuration = opts.discoveryBurstDuration
 	announcer.BurstInterval = opts.discoveryBurstInterval
 
@@ -433,7 +442,7 @@ func runServe(opts serveOptions) error {
 	// TV can discover/pair relume-tv before the Pro is paired; relume-tv just returns an
 	// empty light list until the Pro pairing completes, then hot-loads the lights.
 	if pro == nil {
-		log.Warn("no hue bridge pro paired yet – auto-pairing in background; TAP the hue bridge pro link button")
+		log.Warn("no hue bridge pro paired yet, auto-pairing in background, TAP the hue bridge pro link button")
 		go autoPairPro(ctx, cfg, iface, clip, controlled, liveColors, proStats, setup, opts.skipTLS, log)
 	} else {
 		// No restart turn-off at startup: the controlled set is empty here (no TV write
@@ -482,13 +491,13 @@ func runServe(opts serveOptions) error {
 		// wizard tracks transitions without waiting for the ~1s snapshot tick (and so a
 		// reachability flip in step 3/5 reaches the browser immediately).
 		setup.setOnChange(func() { uiHub.SetSnapshot(webui.BuildSnapshot(src)) })
-		uiSrv := webui.NewServer(fmt.Sprintf(":%d", uiPort), uiHub, src, log)
+		uiSrv := webui.NewServer(fmt.Sprintf(":%d", uiPort), uiHub, src, log.With("area", "webui"))
 		go func() {
 			if err := uiSrv.Run(ctx); err != nil {
-				log.Warn("web ui server stopped", "err", err)
+				log.Warn("web UI server failed", logging.Err(err))
 			}
 		}()
-		log.Info("web ui enabled", "addr", fmt.Sprintf(":%d", uiPort))
+		log.Info("web UI enabled", "addr", fmt.Sprintf(":%d", uiPort))
 	}
 
 	// Summarize the high-frequency Ambilight light-state writes periodically instead
@@ -509,7 +518,7 @@ func runServe(opts serveOptions) error {
 		// Entertainment mode: run the real DTLS receiver on :2100. It decrypts the
 		// TV's stream (PSK = the clientkey relume-tv minted at pairing) and decodes the
 		// HueStream frames.
-		recv := entertainment.NewReceiver(ip, cfg.PSKForUser, log)
+		recv := entertainment.NewReceiver(ip, cfg.PSKForUser, log.With("area", "entertainment"))
 		// Count stream frames as activity so the idle-off monitor doesn't turn the
 		// lights off mid-stream (the TV streams via DTLS, not REST writes, here), and
 		// record each frame's arrival so the UI can show the live frame rate.
@@ -528,7 +537,7 @@ func runServe(opts serveOptions) error {
 		// (its fallback sink IS clip.ForwardLight). It resolves its Pro target LIVE from
 		// cfg.GetPro() on each establish, so a pairing completed by autoPairPro or an IP
 		// change followed by proWatcher takes effect on the next stream without rebuilding it.
-		streamer := entertainment.NewProStreamer(nil, "", "", nil, clip.ForwardLight, log)
+		streamer := entertainment.NewProStreamer(nil, "", "", nil, clip.ForwardLight, log.With("area", "pro_stream"))
 		streamer.SetProResolver(func() (entertainment.ProClient, string, string, []byte, bool) {
 			p := cfg.GetPro()
 			if p == nil || p.ClientKey == "" {
@@ -566,7 +575,7 @@ func runServe(opts serveOptions) error {
 		// instead of re-finding it each stream (Phase D).
 		streamer.SetConfigStore(cfg.LoadEntConfigID, func(id string) {
 			if err := cfg.SaveEntConfigID(id); err != nil {
-				log.Warn("persisting relume-tv entertainment config id", "err", err)
+				log.Warn("persisting relume-tv entertainment config id failed", logging.Err(err))
 			}
 		})
 		entStreamer = streamer
@@ -582,10 +591,10 @@ func runServe(opts serveOptions) error {
 			streamer.Stop(remote)
 		}
 		recv.OnFrame = streamer.Push
-		log.Info("entertainment mode: DTLS receiver on udp :2100 → streaming to the hue bridge pro over DTLS (REST fallback)")
+		log.Info("entertainment mode, DTLS receiver on UDP :2100, streaming to the hue bridge pro over DTLS (REST fallback)")
 		go func() {
 			if err := recv.Run(ctx); err != nil && ctx.Err() == nil {
-				log.Warn("entertainment receiver", "err", err)
+				log.Warn("entertainment receiver failed", logging.Err(err))
 			}
 		}()
 	}
@@ -594,7 +603,7 @@ func runServe(opts serveOptions) error {
 	// the lights off — the TV sends no off signal, it just stops writing. Disabled
 	// when the timeout is 0.
 	if sc.idleOff > 0 || sc.idleOffFallback > 0 {
-		log.Info("idle-off monitor active", "timeout", sc.idleOff.String(), "timeout_rest_fallback", sc.idleOffFallback.String())
+		log.Info("idle-off monitor active", "timeout", sc.idleOff, "timeout_rest_fallback", sc.idleOffFallback)
 		timeout := func() time.Duration {
 			if sc.entertainmentMode && clip.InFallback() {
 				return sc.idleOffFallback
@@ -606,19 +615,19 @@ func runServe(opts serveOptions) error {
 
 	go func() {
 		if err := announcer.Run(ctx); err != nil && ctx.Err() == nil {
-			log.Warn("mdns announcer", "err", err)
+			log.Warn("mDNS announcer failed", logging.Err(err))
 		}
 	}()
 
 	if opts.debug {
-		obs := diag.NewMDNSObserver(ip, log)
+		obs := diag.NewMDNSObserver(ip, log.With("area", "mdns_observer"))
 		obs.DebugTVIP = opts.tvIP
 		go func() {
 			if err := obs.Run(ctx); err != nil && ctx.Err() == nil {
-				log.Warn("mdns observer", "err", err)
+				log.Warn("mDNS observer failed", logging.Err(err))
 			}
 		}()
-		log.Info("debug mode active: SSDP/HTTP diagnostics + mDNS observer", "tvIP", opts.tvIP)
+		log.Info("debug mode active (SSDP/HTTP diagnostics + mDNS observer)", "tv_ip", opts.tvIP)
 	}
 
 	httpSrv := newTVServer(opts.httpPort, tvHandler(clip.Handler(), log))
@@ -634,7 +643,7 @@ func runServe(opts serveOptions) error {
 		}()
 	}
 
-	log.Info("http server started", "addr", httpSrv.Addr)
+	log.Info("started", "addr", httpSrv.Addr)
 	// Serve blocks until SIGINT/SIGTERM or ctx ends, then drains for up to 5s.
 	err = tvServeError(httpx.Serve(ctx, httpSrv, 5*time.Second), log)
 	cancel()
@@ -664,7 +673,7 @@ func runServe(opts serveOptions) error {
 	stopEntertainment(entStreamer)
 	// A slow stream release may have outlasted the write: ask again before warning.
 	if !<-fenced && !clip.CloseLightWrites(0) {
-		log.Warn("a light write to the hue bridge pro is still in flight; turning off anyway", "after", shutdownWriteBudget.String())
+		log.Warn("a light write to the hue bridge pro is still in flight, turning off anyway", "after", shutdownWriteBudget)
 	}
 	// Stop accepting TV writes first (above), then turn the driven lights off so they
 	// don't stay frozen on their last Ambilight color across the restart. GetPro reads
@@ -673,6 +682,7 @@ func runServe(opts serveOptions) error {
 	if shutPro := cfg.GetPro(); shutPro != nil {
 		turnOffBounded(bridgepro.New(shutPro), log, inZoneUUIDs(clip, controlled.Current()), shutdownTurnOffBudget)
 	}
+	log.Info("stopped")
 	return nil
 }
 
@@ -702,7 +712,7 @@ func turnOffBounded(client *bridgepro.Client, log *slog.Logger, ids []string, ma
 	select {
 	case <-done:
 	case <-time.After(max):
-		log.Warn("shutdown turn-off timed out (hue bridge pro unreachable?) — exiting anyway", "after", max.String())
+		log.Warn("shutdown turn-off timed out (hue bridge pro unreachable?), exiting anyway", "after", max)
 	}
 }
 
@@ -795,7 +805,7 @@ func monitorIdle(ctx context.Context, clip *clipv1.Server, cfg *config.Config, c
 			// GetPro reads the pairing under its mutex — autoPairPro/watchPro may
 			// re-pair concurrently. nil while no Pro is paired: nothing to turn off.
 			if pro := cfg.GetPro(); pro != nil {
-				log.Info("ambilight idle: turning the ambilight lights off", "idle_for", now.Sub(lastSeen).Round(time.Second).String())
+				log.Info("ambilight idle, turning the ambilight lights off", "idle_for", now.Sub(lastSeen).Round(time.Second))
 				bridge.TurnOffControlled(bridgepro.New(pro), log, "idle-off", inZoneUUIDs(clip, controlled.Current()))
 			}
 		}
@@ -842,24 +852,24 @@ func autoPairPro(ctx context.Context, cfg *config.Config, iface *net.Interface, 
 		switch {
 		case derr == nil && h != "":
 			host, discoveryID = h, id
-			log.Info("hue bridge pro discovered", "host", host, "modelid", modelID, "via", "mDNS (_hue._tcp.local)")
+			log.Info("hue bridge pro discovered", "host", host, "model_id", modelID, "via", "mDNS (_hue._tcp.local)")
 			setup.setPrecond(true, host, true, "")
 		case errors.Is(derr, ErrNoProBridge):
 			// (b) a bridge was found but it is not a Pro — surface the actual modelid.
 			msg := "A Hue bridge was found, but it is not a Hue Bridge Pro (BSB003). relume-tv requires a Hue Bridge Pro."
-			log.Warn("hue bridge pro not paired yet: discovered bridge is not a Hue Bridge Pro; retrying", "err", derr)
+			log.Warn("hue bridge pro not paired yet, discovered bridge is not a Hue Bridge Pro, retrying", logging.Err(derr))
 			setup.setPrecond(true, "", false, msg)
 		case errors.Is(derr, ErrProModelUnknown):
 			// (c)-ish a bridge was found but unreachable to confirm its modelid.
-			log.Warn("hue bridge pro not paired yet: a bridge was found but is unreachable to confirm it is a Hue Bridge Pro; retrying", "err", derr)
+			log.Warn("hue bridge pro not paired yet, a bridge was found but is unreachable to confirm it is a Hue Bridge Pro, retrying", logging.Err(derr))
 			setup.setPrecond(true, "", false, "A bridge was found but could not be reached to confirm it is a Hue Bridge Pro. Is it powered on?")
 		case derr != nil:
 			// (c) the mDNS discovery subsystem itself failed (no multicast interface, etc.).
-			log.Warn("hue bridge pro not paired yet: mDNS discovery unavailable — turn the hue bridge pro on and check this host is on the same network; retrying", "err", derr)
+			log.Warn("hue bridge pro not paired yet, mDNS discovery unavailable, turn the hue bridge pro on and check this host is on the same network, retrying", logging.Err(derr))
 			setup.setPrecond(false, "", false, "Can't run local (mDNS) discovery. Turn your Hue Bridge Pro on and make sure this host is on the same network.")
 		default:
 			// (a) discovery worked but found no bridge → the Hue Bridge Pro is off/absent.
-			log.Warn("hue bridge pro not paired yet: no bridge found via mDNS — turn the hue bridge pro on; retrying")
+			log.Warn("hue bridge pro not paired yet, no bridge found via mDNS, turn the hue bridge pro on, retrying")
 			setup.setPrecond(true, "", false, "No Hue Bridge Pro found yet — please turn it on and connect it to the same network.")
 		}
 		if host != "" {
@@ -883,35 +893,35 @@ func autoPairPro(ctx context.Context, cfg *config.Config, iface *net.Interface, 
 		if ferr == nil {
 			pro = p
 			if pro.CertSHA256 != "" {
-				log.Info("hue bridge pro certificate pinned", "sha256", pro.CertSHA256)
+				log.Info("hue bridge pro certificate pinned", "cert_sha256", pro.CertSHA256)
 			}
 			break
 		}
-		log.Warn("hue bridge pro not paired yet: cannot reach it to pin its certificate — power the hue bridge pro on; retrying", "host", host, "err", ferr)
+		log.Warn("hue bridge pro not paired yet, cannot reach it to pin its certificate, power the hue bridge pro on, retrying", "host", host, logging.Err(ferr))
 		if !run.Sleep(ctx, 15*time.Second) {
 			return
 		}
 	}
 
-	log.Info("waiting for the hue bridge pro link button — TAP it now", "host", host)
+	log.Info("waiting for the hue bridge pro link button, TAP it now", "host", host)
 	paired, perr := bridgepro.NewPairer("relume-tv#"+hostname()).
 		WaitForLinkButton(ctx, pro, time.Time{}, func(attempt int) {
 			if attempt%6 == 0 {
-				log.Info("still waiting for the hue bridge pro link button — TAP it", "host", host)
+				log.Info("still waiting for the hue bridge pro link button, TAP it", "host", host)
 			}
 		})
 	if perr != nil {
 		return // ctx cancelled during the wait
 	}
 	if serr := cfg.SetPro(paired); serr != nil {
-		log.Error("persisting hue bridge pro pairing", "err", serr)
+		log.Error("persisting hue bridge pro pairing failed", logging.Err(serr))
 		return
 	}
 	client := bridgepro.New(paired)
 	clip.SetLightProvider(newProvider(client, controlled, live, stats, log))
 	log.Info("hue bridge pro paired (auto)", "", paired)
 	if lights, lerr := client.Lights(); lerr == nil {
-		log.Info("hue bridge pro lights available", "count", len(lights), "color", colorCapable(lights))
+		log.Info("hue bridge pro lights available", "count", len(lights), "color_count", colorCapable(lights))
 	}
 	// Advance the wizard past step 1 (proPaired) promptly.
 	setup.recomputeNow()
@@ -1011,7 +1021,7 @@ func hostname() string {
 // failure (a port that cannot bind) stays an error.
 func tvServeError(err error, log *slog.Logger) error {
 	if errors.Is(err, context.DeadlineExceeded) {
-		log.Warn("http drain timed out; shutting down anyway", logging.Err(err))
+		log.Warn("http drain timed out, shutting down anyway", logging.Err(err))
 		return nil
 	}
 	return err

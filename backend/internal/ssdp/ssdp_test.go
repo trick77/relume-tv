@@ -202,6 +202,30 @@ func TestHandle_ignoresNotifyButLogsItInDebug(t *testing.T) {
 	}
 }
 
+func TestSendNotify_debugLogsEachVariantAndAFailedSend(t *testing.T) {
+	server, client := udpPair(t)
+	var buf strings.Builder
+	r := testResponder()
+	r.log = slog.New(slog.NewTextHandler(&buf, nil))
+	r.Debug = true
+	group := client.LocalAddr().(*net.UDPAddr)
+
+	r.sendNotify(server, group)
+	if got := readAll(t, server, client); len(got) != 3 {
+		t.Fatalf("sent %d notifies, want 3", len(got))
+	}
+	if out := buf.String(); strings.Count(out, "kind=notify") != 3 || !strings.Contains(out, "cache_control=") {
+		t.Errorf("debug lines = %s", out)
+	}
+
+	buf.Reset()
+	server.Close()
+	r.sendNotify(server, group)
+	if out := buf.String(); strings.Count(out, "\n") != 1 || !strings.Contains(out, "SSDP notify failed") || !strings.Contains(out, "err=") {
+		t.Errorf("failure lines = %s, want one", out)
+	}
+}
+
 func TestRunBurst_sendsImmediatelyAndOnIntervalUntilDuration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Given
