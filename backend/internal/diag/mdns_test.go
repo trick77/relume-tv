@@ -27,6 +27,40 @@ func TestShouldLogMDNS(t *testing.T) {
 	}
 }
 
+// A pointer back to the start of a run of labels re-reads the run on every jump.
+// The jump bound alone ends that only after len(msg) passes, each collecting
+// len(msg)/2 labels: one datagram, gigabytes of slice. The name-length bound ends it
+// inside the first pass.
+func TestReadName_stopsAtTheLongestNameALoopCanBuild(t *testing.T) {
+	msg := make([]byte, 12, 1472)
+	for len(msg) < 1470 {
+		msg = append(msg, 1, 'a')
+	}
+	msg = append(msg, 0xC0, 12) // back to the first label
+
+	_, stoppedAt, ok := readName(msg, 12)
+
+	if ok {
+		t.Fatal("readName accepted a name that loops over its own labels")
+	}
+	if stoppedAt > 12+maxNameLen {
+		t.Fatalf("readName read on to offset %d; want it to stop within %d bytes of name", stoppedAt, maxNameLen)
+	}
+}
+
+// The longest legal name still parses.
+func TestReadName_acceptsAFullLengthName(t *testing.T) {
+	msg := make([]byte, 12)
+	for range 4 { // 4 labels of 62 bytes: 4*63 = 252 bytes of name
+		msg = append(msg, 62)
+		msg = append(msg, make([]byte, 62)...)
+	}
+	msg = append(msg, 0)
+	if _, _, ok := readName(msg, 12); !ok {
+		t.Fatal("readName rejected a name within the 255-byte limit")
+	}
+}
+
 func TestReadName_terminatesOnPointerLoop(t *testing.T) {
 	// A crafted DNS message whose two compression pointers reference each other: the
 	// offset-12 pointer points at offset 14 and the offset-14 pointer back at 12. A
