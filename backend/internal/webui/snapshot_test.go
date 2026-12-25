@@ -106,6 +106,30 @@ func TestBuildSnapshot_LightOnState(t *testing.T) {
 	}
 }
 
+type recentSource struct {
+	fakeSource
+	at time.Time
+}
+
+func (s recentSource) LastActivity() time.Time { return s.at }
+
+// The UI measures ages against the server's clock, in the same precision as the
+// timestamps it subtracts from it.
+func TestBuildSnapshot_CarriesTheServerTime(t *testing.T) {
+	before := time.Now().Truncate(time.Millisecond)
+	at := before.Add(-1234 * time.Millisecond)
+	s := BuildSnapshot(recentSource{at: at})
+	after := time.Now()
+
+	now, err := time.Parse(time.RFC3339, s.Now)
+	if err != nil || now.Before(before) || now.After(after) {
+		t.Fatalf("now = %q (err %v), want between %v and %v", s.Now, err, before, after)
+	}
+	if last, err := time.Parse(time.RFC3339, s.LastActivity); err != nil || !last.Equal(at) {
+		t.Fatalf("lastActivity = %q (err %v), want %v to the millisecond", s.LastActivity, err, at)
+	}
+}
+
 // forwardErrors must always serialize (no omitempty) so the Backpressure card can
 // distinguish "0 errors" from a missing field.
 func TestBuildSnapshot_BackpressureFieldsFlowThrough(t *testing.T) {

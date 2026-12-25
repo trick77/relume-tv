@@ -34,6 +34,7 @@ type LiveColor struct {
 type Snapshot struct {
 	Version      string      `json:"version"`
 	StartedAt    string      `json:"startedAt"`
+	Now          string      `json:"now"` // server time of this snapshot: the browser's clock may be off
 	ProPaired    bool        `json:"proPaired"`
 	ProName      string      `json:"proName"`
 	ProHost      string      `json:"proHost"`
@@ -209,11 +210,13 @@ type StateSource interface {
 	PowerCycleSkipped() bool
 }
 
+// rfc3339 keeps milliseconds: the UI subtracts these from each other, and whole
+// seconds would shift an age by up to one, much of its 2.5 s "Live" window.
 func rfc3339(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	return t.UTC().Format(time.RFC3339)
+	return t.UTC().Format("2006-01-02T15:04:05.000Z07:00")
 }
 
 // BuildSnapshot assembles a Snapshot from the source. It reads no secrets.
@@ -369,5 +372,6 @@ func BuildSnapshot(src StateSource) Snapshot {
 			return ai < aj
 		})
 	}
+	s.Now = rfc3339(time.Now()) // last, so no timestamp above lies after it
 	return s
 }

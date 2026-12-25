@@ -1,5 +1,14 @@
 const app = document.getElementById("app");
 
+// serverNow is the server's current time (ms epoch). All timestamps in a snapshot are
+// the server's, so ages are measured against its clock: a browser clock a few seconds
+// off would read "Idle" during a live stream. render() refreshes the offset from each
+// snapshot; it stays 0 (the browser clock) when a snapshot carries no server time.
+let _clockOffsetMs = 0;
+function serverNow() {
+  return Date.now() + _clockOffsetMs;
+}
+
 // Convert a CIE xy colour to an approximate sRGB string for the tile. Brightness
 // is intentionally NOT used: the swatch shows the lamp's colour only. We fix the
 // luminance and normalise to the brightest channel so every hue renders at full,
@@ -113,7 +122,7 @@ const forwardErrDecayMs = 60000;
 // there have been errors AND the last one is recent enough not to have decayed.
 function forwardErrActive(s) {
   if (!(s.forwardErrors > 0) || !s.lastForwardErr) return false;
-  return Date.now() - Date.parse(s.lastForwardErr) < forwardErrDecayMs;
+  return serverNow() - Date.parse(s.lastForwardErr) < forwardErrDecayMs;
 }
 
 // backpressureVal shows how relume-tv shields the Hue Bridge Pro. coalesceRate (drops/s)
@@ -175,7 +184,7 @@ function fmtUptime(ms) {
 }
 function tickUptime() {
   const el = document.getElementById("uptime");
-  if (el && _startedAtMs) el.textContent = "↑ " + fmtUptime(Date.now() - _startedAtMs);
+  if (el && _startedAtMs) el.textContent = "↑ " + fmtUptime(serverNow() - _startedAtMs);
 }
 
 // _lastActivityMs holds the time (ms epoch) of the most recent Ambilight write, so
@@ -192,17 +201,17 @@ const fmtSinceLive = 2500;
 // cold-start note before any activity. Keyed off _lastActivityMs (the same freshness
 // livenessVal uses), so it reads truthfully without depending on health-label semantics.
 function livenessSub() {
-  if (_lastActivityMs && Date.now() - _lastActivityMs < fmtSinceLive) {
+  if (_lastActivityMs && serverNow() - _lastActivityMs < fmtSinceLive) {
     return "Streaming<br>to Hue Bridge Pro";
   }
   if (!_lastActivityMs) return "No updates yet";
-  return "for " + fmtUptime(Date.now() - _lastActivityMs);
+  return "for " + fmtUptime(serverNow() - _lastActivityMs);
 }
 // livenessVal is the Liveness card value: always just the dotted status (● Live / ● Idle).
 // The elapsed-since-last-update detail lives in the subtitle (livenessSub), so the value
 // never shows a duration — no number appears twice on the card.
 function livenessVal() {
-  if (_lastActivityMs && Date.now() - _lastActivityMs < fmtSinceLive) {
+  if (_lastActivityMs && serverNow() - _lastActivityMs < fmtSinceLive) {
     return `<span class="ok">●</span> Live`;
   }
   return `<span class="idle">●</span> Idle`;
@@ -379,7 +388,7 @@ function renderDashboard(s) {
         <div class="step"><div class="lbl">TV pairing</div><div class="val">${s.tvClients.length ? "Philips TV" : "—"}</div><div class="sub">${s.tvClients.map(c => esc(tvModel(c))).join("<br>")}</div></div>
         <div class="step"><div class="lbl">Mode <span class="info" tabindex="0" data-tip="Entertainment: low-latency DTLS stream to the Hue Bridge Pro (default). REST: per-light REST writes — the automatic fallback when the TV is not streaming entertainment.">i</span></div><div class="val">${modeLabel(s)}${s.fallback ? " (fallback)" : ""}</div><div class="sub">${esc(proPathSub(s))}</div></div>
         <div class="step"><div class="lbl">Liveness</div><div class="val" id="liveness">${livenessVal()}</div><div class="sub">${livenessSub()}</div></div>
-        <div class="step"><div class="lbl">Uptime</div><div class="val" id="uptime">${s.startedAt ? esc("↑ " + fmtUptime(Date.now() - Date.parse(s.startedAt))) : "—"}</div><div class="sub">Running</div></div>
+        <div class="step"><div class="lbl">Uptime</div><div class="val" id="uptime">${s.startedAt ? esc("↑ " + fmtUptime(serverNow() - Date.parse(s.startedAt))) : "—"}</div><div class="sub">Running</div></div>
       </div>
       <div class="pipe row2">
         <div class="step"><div class="lbl">Lights</div><div class="val">${driven}</div><div class="sub">Driven by TV</div></div>
@@ -432,6 +441,8 @@ const logRow = (e) =>
   `<div class="logrow"><span class="ts">${esc((e.time || "").slice(11, 19))}</span><span class="tag${lvlClass(e.level)}">${esc(e.level)}</span><span class="msg">${esc(e.msg)}</span>${e.attrs ? `<span class="attrs">${esc(e.attrs)}</span>` : ``}</div>`;
 
 function render(s) {
+  const now = Date.parse(s.now);
+  _clockOffsetMs = Number.isNaN(now) ? 0 : now - Date.now();
   _startedAtMs = s.startedAt ? Date.parse(s.startedAt) : null;
   _lastActivityMs = s.lastActivity ? Date.parse(s.lastActivity) : null;
   // Steady-state gate: the backend's committed setup-complete state decides, NOT the
