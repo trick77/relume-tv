@@ -526,10 +526,31 @@ func (s *ProStreamer) run(ctx context.Context, done chan struct{}) {
 			}
 			continue
 		}
-		backoff = time.Second
+		up := time.Now()
 		s.sendLoop(ctx) // returns on ctx cancel or send error
+		if ctx.Err() != nil {
+			return
+		}
+		// The send failed. Pause before the next establish, on the same backoff as a
+		// failed one: a Pro that takes the stream and drops it again at once (another
+		// app owns the area, it is rebooting) was otherwise hit with a start, a
+		// handshake and a stop in a tight loop. Only a stream that held for a while
+		// starts over at the shortest pause.
+		if time.Since(up) >= stableStream {
+			backoff = time.Second
+		}
+		if !run.Sleep(ctx, backoff) {
+			return
+		}
+		if backoff < 15*time.Second {
+			backoff *= 2
+		}
 	}
 }
+
+// stableStream is how long a DTLS stream must have held for its loss to count as a
+// one-off rather than as one more failed attempt.
+const stableStream = 30 * time.Second
 
 // establish ensures the relume-tv entertainment_configuration exists and is started,
 // then dials the DTLS-PSK client and builds the TV→Pro channel map.

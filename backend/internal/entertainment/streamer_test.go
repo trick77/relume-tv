@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/trick77/ship/kit/waittest"
@@ -403,6 +404,96 @@ func TestProStreamer_reconnectStress(t *testing.T) {
 	if s.Path() != "rest" {
 		t.Fatalf("Path() = %q, want rest", s.Path())
 	}
+}
+
+// brokenConn takes the handshake and fails every write, like a Pro that accepts the
+// stream and drops it again at once.
+type brokenConn struct{ fakeConn }
+
+func (c *brokenConn) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+// A stream that dies on its first frame is re-established on a growing pause, not
+// in a tight loop of start, handshake and stop against the Pro. Virtual time: the
+// 20 s below take no wall time.
+func TestProStreamer_backsOffWhenTheStreamKeepsDying(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var dials atomic.Int32
+		s := quietStreamer(oneLightPro(), nil)
+		s.dial = func(context.Context, string, int, string, []byte) (net.Conn, error) {
+			dials.Add(1)
+			return &brokenConn{}, nil
+		}
+		frame := &huestream.Frame{
+			ColorSpace: huestream.ColorSpaceXY,
+			Channels:   []huestream.Channel{{ID: 1, A: 0x4000, B: 0x6000, C: 0x8000}},
+		}
+
+		s.Start("tv")
+		// The TV keeps streaming at 25 Hz, so every new stream has a frame to send
+		// (and to fail on) within a tick.
+		for range 20 * 25 {
+			s.Push("tv", frame)
+			time.Sleep(40 * time.Millisecond)
+		}
+		s.Stop("tv")
+
+		// Pauses of 1, 2, 4 and 8 s fit into 20 s: five attempts. Without the pause
+		// there is one per send tick, hundreds.
+		if got := dials.Load(); got < 3 || got > 6 {
+			t.Fatalf("%d DTLS dials in 20 s of a stream that dies at once; want about 5 (backoff)", got)
+		}
+	})
+}
+
+// A stream that held for a while and then drops is re-established after the
+// shortest pause, whatever the backoff had grown to before.
+func TestProStreamer_longLivedStreamReconnectsQuickly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var dials atomic.Int32
+		var healthy atomic.Bool
+		s := quietStreamer(oneLightPro(), nil)
+		s.dial = func(context.Context, string, int, string, []byte) (net.Conn, error) {
+			dials.Add(1)
+			return &flakyConn{ok: &healthy}, nil
+		}
+		frame := &huestream.Frame{
+			ColorSpace: huestream.ColorSpaceXY,
+			Channels:   []huestream.Channel{{ID: 1, A: 0x4000, B: 0x6000, C: 0x8000}},
+		}
+		stream := func(d time.Duration) {
+			for range int(d / (40 * time.Millisecond)) {
+				s.Push("tv", frame)
+				time.Sleep(40 * time.Millisecond)
+			}
+		}
+
+		s.Start("tv")
+		stream(10 * time.Second) // dying streams grow the backoff to 8 s
+		healthy.Store(true)
+		stream(60 * time.Second) // the next attempt holds, well past stableStream
+		before := dials.Load()
+		healthy.Store(false) // it drops
+		stream(1500 * time.Millisecond)
+		got := dials.Load() - before
+		s.Stop("tv")
+
+		if got != 1 {
+			t.Fatalf("%d dials within 1.5 s of losing a long-lived stream; want 1 (the 1 s pause)", got)
+		}
+	})
+}
+
+// flakyConn writes fine while *ok is set and fails otherwise.
+type flakyConn struct {
+	fakeConn
+	ok *atomic.Bool
+}
+
+func (c *flakyConn) Write(b []byte) (int, error) {
+	if c.ok.Load() {
+		return len(b), nil
+	}
+	return 0, io.ErrClosedPipe
 }
 
 // TestProStreamer_stopCancelsInFlightDial proves PROBLEM 2: a Stop during the DTLS
