@@ -483,6 +483,148 @@ func TestProStreamer_longLivedStreamReconnectsQuickly(t *testing.T) {
 	})
 }
 
+// The DTLS path reports the lights it drives, refreshed per rollup and not per frame,
+// and only those the TV streams: light 2 is in the Pro config but never gets a colour.
+func TestProStreamer_reportsTheLightsItDrives(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var reports [][]string
+		s := quietStreamer(twoLightPro(configFull(testConfigID, 5, "svc-A", "svc-B")), nil)
+		s.OnDriven = func(lightUUIDs []string) {
+			mu.Lock()
+			reports = append(reports, lightUUIDs)
+			mu.Unlock()
+		}
+		s.dial = func(context.Context, string, int, string, []byte) (net.Conn, error) {
+			return &fakeConn{}, nil
+		}
+
+		s.Start("tv")
+		for range 12 * 25 { // 12 s at 25 Hz
+			s.Push("tv", &huestream.Frame{
+				ColorSpace: huestream.ColorSpaceXY,
+				Channels:   []huestream.Channel{{ID: 1, A: 0x4000, B: 0x6000, C: 0x8000}},
+			})
+			time.Sleep(40 * time.Millisecond)
+		}
+		s.Stop("tv")
+
+		// First frame, the rollups at 5 and 10 s, the end of the stream.
+		if len(reports) != 4 {
+			t.Fatalf("%d reports in 12 s of streaming, want 4: %v", len(reports), reports)
+		}
+		for _, r := range reports {
+			if !slices.Equal(r, []string{"uuid-A"}) {
+				t.Fatalf("reported %v, want only the streamed light [uuid-A]", r)
+			}
+		}
+	})
+}
+
+// A bulb added on the Pro mid-stream shifts the positional v1 ids: 1 then names the
+// new bulb. The stream still drives the light it started with, so that one is reported,
+// or the turn-off would hit a lamp the TV never drove.
+func TestProStreamer_reportsTheSameLightsAfterABulbIsAdded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pro := oneLightPro()
+		var last []string
+		reports := 0
+		s := quietStreamer(pro, nil)
+		s.OnDriven = func(lightUUIDs []string) { last = lightUUIDs; reports++ }
+		s.dial = func(context.Context, string, int, string, []byte) (net.Conn, error) {
+			return &fakeConn{}, nil
+		}
+		s.Start("tv")
+		synctest.Wait() // established, waiting for the first frame
+
+		pro.lights = append([]bridgepro.Light{colorLight("uuid-0", "dev-0")}, pro.lights...)
+		s.Push("tv", &huestream.Frame{
+			ColorSpace: huestream.ColorSpaceXY,
+			Channels:   []huestream.Channel{{ID: 1, A: 0x4000, B: 0x6000, C: 0x8000}},
+		})
+		time.Sleep(6 * time.Second) // the first frame and one rollup
+		s.Stop("tv")
+
+		if reports < 2 || !slices.Equal(last, []string{"uuid-A"}) {
+			t.Fatalf("%d reports, last %v; want at least 2 naming [uuid-A]", reports, last)
+		}
+	})
+}
+
+// slowStopPro holds the stop request until release is closed.
+type slowStopPro struct {
+	*stubPro
+	stopping, release chan struct{}
+}
+
+func (p *slowStopPro) StopStream(id string) error {
+	close(p.stopping)
+	<-p.release
+	return p.stubPro.StopStream(id)
+}
+
+// A lights-off over REST must wait for the Pro to have stopped the area, not just for
+// the streamer to have left the DTLS path.
+func TestProStreamer_areaActiveUntilTheStopReturned(t *testing.T) {
+	pro := &slowStopPro{stubPro: oneLightPro(), stopping: make(chan struct{}), release: make(chan struct{})}
+	s := quietStreamer(pro, nil)
+	s.dial = func(context.Context, string, int, string, []byte) (net.Conn, error) {
+		return &fakeConn{}, nil
+	}
+	if s.AreaActive() {
+		t.Fatal("area active before any stream")
+	}
+	s.Start("tv")
+	waittest.For(t, "DTLS path up", func() bool { return s.Path() == "dtls" })
+
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		s.Stop("tv")
+	}()
+	waittest.Done(t, "stop request", pro.stopping)
+	if s.Path() != "rest" || !s.AreaActive() {
+		t.Errorf("while the Pro is stopping: path = %q, area active = %v; want rest, true", s.Path(), s.AreaActive())
+	}
+	close(pro.release)
+	waittest.Done(t, "Stop", stopped)
+	if s.AreaActive() {
+		t.Fatal("area still active after Stop")
+	}
+}
+
+// On shutdown the receiver's Stop and the shutdown path's own Stop overlap: the
+// second must not return, and let the lights-off run, while the first still waits
+// for the Pro.
+func TestProStreamer_secondStopWaitsForTheFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pro := &slowStopPro{stubPro: oneLightPro(), stopping: make(chan struct{}), release: make(chan struct{})}
+		s := quietStreamer(pro, nil)
+		s.dial = func(context.Context, string, int, string, []byte) (net.Conn, error) {
+			return &fakeConn{}, nil
+		}
+		s.Start("tv")
+		synctest.Wait()
+
+		go s.Stop("tv")
+		<-pro.stopping
+		var returned atomic.Bool
+		go func() {
+			s.Stop("shutdown")
+			returned.Store(true)
+		}()
+		synctest.Wait()
+		if returned.Load() {
+			t.Error("second Stop returned while the Pro was still stopping the area")
+		}
+		close(pro.release)
+		synctest.Wait()
+		if !returned.Load() {
+			t.Error("second Stop did not return after the first finished")
+		}
+	})
+}
+
 // flakyConn writes fine while *ok is set and fails otherwise.
 type flakyConn struct {
 	fakeConn

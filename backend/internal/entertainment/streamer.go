@@ -187,6 +187,12 @@ type ProStreamer struct {
 	// easing cut the jitter and how many crass spikes the median dropped.
 	OnWindowStats func(briJump, colJump, spikesSuppressed uint32)
 
+	// OnDriven, if set, is called with the Pro UUIDs of the lights the DTLS stream
+	// drives: on the first frame sent to the Pro, then once per 5s rollup and at the
+	// stream's end while frames go out. It is what tells the restart/idle turn-off about
+	// these lights, as no REST write reports them. Not per frame: the send path is 50 Hz.
+	OnDriven func(lightUUIDs []string)
+
 	// port overrides the Pro DTLS port (default 2100); for tests.
 	port int
 	// dial is the DTLS dialer seam (default dialPro); for tests. The ctx is the run
@@ -220,6 +226,8 @@ type ProStreamer struct {
 	// cancelling so Start/Stop are strictly serial (the old run has fully exited
 	// before teardown). nil when no run goroutine is live (Start returned early).
 	done chan struct{}
+	// stopping holds one token while a Stop runs.
+	stopping chan struct{}
 
 	st state
 }
@@ -241,7 +249,7 @@ type state struct {
 	pro        ProClient // the client that started the live stream; teardown stops it on this exact target
 	configID   string
 	colorSpace uint8
-	remap      map[uint16]uint8            // TV v1 light id → Pro channel id
+	remap      map[uint16]proChannel       // TV v1 light id → Pro channel
 	latest     map[uint8]huestream.Channel // Pro channel id → latest TV colour (smoothing target)
 	current    map[uint8]huestream.Channel // Pro channel id → eased colour actually streamed
 	// history is the recent raw-target ring per Pro channel (newest last, capped at
@@ -251,6 +259,7 @@ type state struct {
 	spikesSuppressed uint32
 	seq              uint8
 	path             string // "dtls" | "rest"
+	areaActive       bool   // see AreaActive
 	// cachedConfigID is the relume-tv config id resolved earlier this process, so repeat
 	// establish calls (stream re-connects, backoff retries) skip the list+match
 	// round-trips. Guarded by st.mu: cheap and still correct now that Stop joins the
@@ -272,6 +281,7 @@ func NewProStreamer(pro ProClient, host, appKey string, clientKey []byte, fallba
 		fallback: fallback, log: log,
 		dial:        dialPro,
 		smoothAlpha: defaultSmoothAlpha,
+		stopping:    make(chan struct{}, 1),
 	}
 	// Default static resolver over the construction-time target — used by tests and any
 	// caller that does not wire a live resolver. A non-empty clientKey means DTLS is
@@ -372,6 +382,22 @@ func (s *ProStreamer) Path() string {
 	return s.st.path
 }
 
+// AreaActive reports whether relume-tv holds its entertainment area on the Pro: from
+// before the start request until the stop request has returned. While it does, a REST
+// write to those lights loses against the stream. Path is no substitute: it reads
+// "rest" already while the area is still being started or stopped.
+func (s *ProStreamer) AreaActive() bool {
+	s.st.mu.Lock()
+	defer s.st.mu.Unlock()
+	return s.st.areaActive
+}
+
+func (s *ProStreamer) setAreaActive(active bool) {
+	s.st.mu.Lock()
+	s.st.areaActive = active
+	s.st.mu.Unlock()
+}
+
 // Start establishes the Pro stream for a TV connection. Establishment runs in a
 // goroutine so frames arriving immediately are not blocked; until DTLS is up, Push
 // routes to the REST fallback. Safe to call repeatedly (no-op while already active).
@@ -407,7 +433,13 @@ func (s *ProStreamer) Start(remote string) {
 // single goroutine — which the entertainment receiver does (OnStreamStart/OnStreamStop
 // fire from its one read loop). Concurrent Start/Stop calls are NOT supported: an
 // old Stop's teardown could disassemble the s.st of a just-started run.
+//
+// Two concurrent Stops are fine: on shutdown the receiver and the shutdown path both
+// call it, and the second returns only once the first has stopped the Pro's area, so
+// the lights-off that follows never meets a live stream.
 func (s *ProStreamer) Stop(remote string) {
+	s.stopping <- struct{}{}
+	defer func() { <-s.stopping }()
 	s.mu.Lock()
 	cancel := s.cancel
 	done := s.done
@@ -442,7 +474,8 @@ func (s *ProStreamer) Push(_ string, f *huestream.Frame) {
 		// hardware-only check.
 		s.st.colorSpace = f.ColorSpace
 		for _, ch := range f.Channels {
-			if proCh, ok := s.st.remap[ch.ID]; ok {
+			if target, ok := s.st.remap[ch.ID]; ok {
+				proCh := target.id
 				raw := huestream.Channel{ID: uint16(proCh), A: ch.A, B: ch.B, C: ch.C}
 				// Gated median spike drop (pre-stage to the EMA easing). Disabled
 				// (window <= 1): the raw target reaches st.latest verbatim, exactly as
@@ -568,6 +601,13 @@ func (s *ProStreamer) establish(ctx context.Context) error {
 	}
 	s.log.Info("hue bridge pro entertainment config ready", "config_id", configID, "config_name", configName, "reused", reused, "channels", channels)
 
+	established := false
+	s.setAreaActive(true)
+	defer func() {
+		if !established {
+			s.setAreaActive(false)
+		}
+	}()
 	if err := pro.StartStream(configID); err != nil {
 		// A reused config can be left active=true if relume-tv restarted mid-stream
 		// (the Pro keeps the area active, ownerless). Starting an already-active
@@ -604,7 +644,26 @@ func (s *ProStreamer) establish(ctx context.Context) error {
 	s.st.spikesSuppressed = 0
 	s.st.path = "dtls"
 	s.st.mu.Unlock()
+	established = true
 	return nil
+}
+
+// reportDriven hands OnDriven the lights that carry a colour on the live stream. Only
+// those: without a subset from the TV the remap covers every colour light in the home,
+// and the turn-off fed by this must not touch one the TV never streamed.
+func (s *ProStreamer) reportDriven() {
+	if s.OnDriven == nil {
+		return
+	}
+	s.st.mu.Lock()
+	uuids := make([]string, 0, len(s.st.latest))
+	for _, ch := range s.st.remap {
+		if _, ok := s.st.latest[ch.id]; ok {
+			uuids = append(uuids, ch.lightUUID)
+		}
+	}
+	s.st.mu.Unlock()
+	s.OnDriven(uuids)
 }
 
 // sendLoop encodes and sends the latest frame at the steady rate until ctx is
@@ -624,6 +683,10 @@ func (s *ProStreamer) sendLoop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			// A light that joined after the last rollup would otherwise go unreported.
+			if sent != prev {
+				s.reportDriven()
+			}
 			return
 		case <-rollup.C:
 			s.st.mu.Lock()
@@ -636,6 +699,7 @@ func (s *ProStreamer) sendLoop(ctx context.Context) {
 				s.log.Debug("hue bridge pro entertainment stream", "frames_5s", sent-prev, "channels", ch, "seq", seq,
 					"bri_max_jump", briJump, "col_max_jump", colJump, "spikes_dropped", spikes)
 				prev = sent
+				s.reportDriven()
 			}
 			if s.OnWindowStats != nil {
 				s.OnWindowStats(briJump, colJump, spikes)
@@ -663,6 +727,9 @@ func (s *ProStreamer) sendLoop(ctx context.Context) {
 			sent++
 			if s.OnSend != nil {
 				s.OnSend()
+			}
+			if sent == 1 {
+				s.reportDriven()
 			}
 		}
 	}
@@ -756,6 +823,7 @@ func (s *ProStreamer) teardown() {
 			s.log.Info("hue bridge pro entertainment stream stopped", "config_id", configID)
 		}
 	}
+	s.setAreaActive(false)
 }
 
 func (s *ProStreamer) setPath(p string) {
@@ -766,8 +834,8 @@ func (s *ProStreamer) setPath(p string) {
 
 // ensureConfig finds the relume-tv entertainment_configuration (or creates one
 // covering all color-capable lights), then reads it back to learn the
-// bridge-assigned channel ids and build the TV-v1-id → Pro-channel-id map.
-func (s *ProStreamer) ensureConfig(pro ProClient) (id string, remap map[uint16]uint8, reused bool, channels int, err error) {
+// bridge-assigned channel ids and build the TV-v1-id → Pro-channel map.
+func (s *ProStreamer) ensureConfig(pro ProClient) (id string, remap map[uint16]proChannel, reused bool, channels int, err error) {
 	lights, err := pro.Lights()
 	if err != nil {
 		return "", nil, false, 0, fmt.Errorf("lights: %w", err)
@@ -800,9 +868,9 @@ func (s *ProStreamer) ensureConfig(pro ProClient) (id string, remap map[uint16]u
 	requested := s.requestedMembers()
 
 	// Build the members (color lights that own an entertainment service) and the
-	// service-rid → TV-v1-id mapping used to interpret the bridge's channels.
+	// service-rid → light mapping used to interpret the bridge's channels.
 	var members []bridgepro.ConfigMember
-	svcToV1 := map[string]uint16{}
+	svcToLight := map[string]tvLight{}
 	for _, l := range lights {
 		if !l.HasColor() {
 			continue
@@ -819,7 +887,7 @@ func (s *ProStreamer) ensureConfig(pro ProClient) (id string, remap map[uint16]u
 			continue // light is not in the TV's requested Ambilight subset
 		}
 		members = append(members, bridgepro.ConfigMember{ServiceRID: svc, X: position(len(members))})
-		svcToV1[svc] = v1
+		svcToLight[svc] = tvLight{v1: v1, uuid: l.ID}
 	}
 	if len(members) == 0 {
 		return "", nil, false, 0, fmt.Errorf("no color-capable lights with an entertainment service")
@@ -835,7 +903,7 @@ func (s *ProStreamer) ensureConfig(pro ProClient) (id string, remap map[uint16]u
 	// as long as it still exists and covers the current light set.
 	if cached := s.cachedID(); cached != "" {
 		if full, gerr := pro.GetEntertainmentConfig(cached); gerr == nil && configCoversServices(full, desired) {
-			remap = remapFromConfig(full, svcToV1)
+			remap = remapFromConfig(full, svcToLight)
 			if len(remap) == 0 {
 				return "", nil, false, 0, fmt.Errorf("no channels mapped to TV light ids")
 			}
@@ -875,7 +943,7 @@ func (s *ProStreamer) ensureConfig(pro ProClient) (id string, remap map[uint16]u
 		full, gerr := pro.GetEntertainmentConfig(id)
 		switch {
 		case gerr == nil && configCoversServices(full, desired):
-			remap = remapFromConfig(full, svcToV1)
+			remap = remapFromConfig(full, svcToLight)
 			if len(remap) == 0 {
 				return "", nil, false, 0, fmt.Errorf("no channels mapped to TV light ids")
 			}
@@ -910,7 +978,7 @@ func (s *ProStreamer) ensureConfig(pro ProClient) (id string, remap map[uint16]u
 	if err != nil {
 		return "", nil, false, 0, fmt.Errorf("get config: %w", err)
 	}
-	remap = remapFromConfig(full, svcToV1)
+	remap = remapFromConfig(full, svcToLight)
 	if len(remap) == 0 {
 		return "", nil, false, 0, fmt.Errorf("no channels mapped to TV light ids")
 	}
@@ -966,22 +1034,36 @@ func configCoversServices(full *bridgepro.EntertainmentConfigFull, desired map[s
 	return true
 }
 
-// remapFromConfig builds the TV-v1-id → Pro-channel-id map from the bridge's
+// tvLight is one light as both sides name it: the TV's v1 id and the Pro's light UUID.
+type tvLight struct {
+	v1   uint16
+	uuid string
+}
+
+// proChannel is one channel of the Pro's entertainment config and the light on it. The
+// UUID is kept because the v1 id is positional: a bulb added mid-stream renumbers the
+// lights, while the running stream keeps driving the ones it started with.
+type proChannel struct {
+	id        uint8
+	lightUUID string
+}
+
+// remapFromConfig builds the TV-v1-id → Pro-channel map from the bridge's
 // read-back config (ground truth — the bridge assigns the channel ids).
-func remapFromConfig(full *bridgepro.EntertainmentConfigFull, svcToV1 map[string]uint16) map[uint16]uint8 {
-	remap := map[uint16]uint8{}
+func remapFromConfig(full *bridgepro.EntertainmentConfigFull, svcToLight map[string]tvLight) map[uint16]proChannel {
+	remap := map[uint16]proChannel{}
 	for _, ch := range full.Channels {
 		if len(ch.Members) == 0 {
 			continue
 		}
-		if v1, ok := svcToV1[ch.Members[0].Service.RID]; ok {
+		if l, ok := svcToLight[ch.Members[0].Service.RID]; ok {
 			// ChannelID arrives as JSON from the bridge. A value outside the
 			// 8-bit range would wrap into a different, valid-looking channel,
 			// so it is skipped rather than silently remapped.
 			if ch.ChannelID < 0 || ch.ChannelID > math.MaxUint8 {
 				continue
 			}
-			remap[v1] = uint8(ch.ChannelID)
+			remap[l.v1] = proChannel{id: uint8(ch.ChannelID), lightUUID: l.uuid}
 		}
 	}
 	return remap
