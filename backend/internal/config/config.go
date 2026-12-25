@@ -188,8 +188,19 @@ func Load(path string) (*Config, error) {
 	if c.SchemaVersion > CurrentSchemaVersion {
 		return nil, fmt.Errorf("config schema version %d is newer than this build supports (%d); upgrade relume-tv", c.SchemaVersion, CurrentSchemaVersion)
 	}
+	// BridgeID slices the serial and every discovery path embeds it, so a short or
+	// non-hex one must fail here with a message, not panic later.
+	if b, herr := hex.DecodeString(c.Identity.Serial); herr != nil || len(b) != 6 {
+		return nil, fmt.Errorf("config %s: identity.serial %q is not 12 hex digits", path, c.Identity.Serial)
+	}
 	if c.APIUsers == nil {
 		c.APIUsers = map[string]*APIUser{}
+	}
+	// A null entry would be dereferenced by every lookup.
+	for name, u := range c.APIUsers {
+		if u == nil {
+			delete(c.APIUsers, name)
+		}
 	}
 	c.path = path
 	// The file already existed: this is a committed install. Persist runtime updates.
@@ -200,12 +211,18 @@ func Load(path string) (*Config, error) {
 // Commit enables persistence and writes the config to disk exactly once, called when
 // the setup completes (the first TV data flows). It is safe to call repeatedly: after
 // the first commit persist is already true and saves behave normally. Callers must
-// not hold any external lock that save() would need.
+// not hold any external lock that save() would need. A failed write leaves
+// persistence off, so Committed stays false and the caller can commit again.
 func (c *Config) Commit() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	was := c.persist
 	c.persist = true
-	return c.save()
+	if err := c.save(); err != nil {
+		c.persist = was
+		return err
+	}
+	return nil
 }
 
 // Committed reports whether the config is being persisted to disk — true for an
@@ -283,17 +300,48 @@ func (c *Config) HasAPIUser(username string) bool {
 	return ok
 }
 
-// APIUserByDeviceType returns the first paired user with the given devicetype, if
-// any. Used to make pairing idempotent (the TV polls POST /api repeatedly).
-func (c *Config) APIUserByDeviceType(deviceType string) (*APIUser, bool) {
+// EnsureAPIUser returns the paired user for a devicetype, creating it when there is
+// none: pairing is idempotent because the TV polls POST /api repeatedly. Lookup and
+// insert share one lock section, so concurrent polls cannot mint two users. A user
+// paired without a clientkey gets one when wantClientKey asks for it; without it the
+// entertainment handshake could never succeed. newUsername and newClientKey mint the
+// credentials. created reports a new user, and the returned value is a copy.
+func (c *Config) EnsureAPIUser(deviceType string, wantClientKey bool, newUsername, newClientKey func() string) (user APIUser, created bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Lowest username wins, so a file that already holds duplicates answers every
+	// poll with the same credentials.
+	var existing *APIUser
 	for _, u := range c.APIUsers {
-		if u.DeviceType == deviceType {
-			return u, true
+		if u.DeviceType == deviceType && (existing == nil || u.Username < existing.Username) {
+			existing = u
 		}
 	}
-	return nil, false
+	if existing != nil {
+		if wantClientKey && existing.ClientKey == "" {
+			// A stored user is never changed in place: readers hold the pointer
+			// outside the lock. The entry is replaced by a copy with the key.
+			keyed := *existing
+			keyed.ClientKey = newClientKey()
+			c.APIUsers[keyed.Username] = &keyed
+			if err := c.save(); err != nil {
+				c.APIUsers[existing.Username] = existing
+				return APIUser{}, false, err
+			}
+			return keyed, false, nil
+		}
+		return *existing, false, nil
+	}
+	u := &APIUser{Username: newUsername(), DeviceType: deviceType}
+	if wantClientKey {
+		u.ClientKey = newClientKey()
+	}
+	c.APIUsers[u.Username] = u
+	if err := c.save(); err != nil {
+		delete(c.APIUsers, u.Username)
+		return APIUser{}, false, err
+	}
+	return *u, true, nil
 }
 
 // GetPro returns the current Hue Bridge Pro pairing data (nil if unpaired). Safe to

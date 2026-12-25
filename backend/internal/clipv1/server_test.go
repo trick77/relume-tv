@@ -800,6 +800,134 @@ func TestDescriptor_OnDescriptorFetch_firesOnlyForTVRequest(t *testing.T) {
 	}
 }
 
+// An unrouted POST from the TV must not mint a whitelist user.
+func TestUnroutedPOST_fromTV_doesNotPair(t *testing.T) {
+	s, ts := newTestServer(t)
+	user := pairTV(t, ts)
+	before := len(s.cfg.APIUsersSnapshot())
+
+	mustPostUA(t, ts.URL+"/api/"+user+"/sensors", `{}`, tvUserAgent).Body.Close()
+
+	if got := len(s.cfg.APIUsersSnapshot()); got != before {
+		t.Fatalf("whitelist grew from %d to %d users", before, got)
+	}
+}
+
+// The trailing-slash form some clients send still pairs.
+func TestPairing_trailingSlash(t *testing.T) {
+	_, ts := newTestServer(t)
+	resp := mustPostUA(t, ts.URL+"/api/", `{"devicetype":"65OLED806/12"}`, tvUserAgent)
+	defer resp.Body.Close()
+	var out []map[string]map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	if len(out) != 1 || out[0]["success"] == nil {
+		t.Fatalf("expected success, got %v", out)
+	}
+}
+
+// A client first paired without a clientkey gets one when it asks later; without
+// it the entertainment handshake has no PSK.
+func TestPairing_existingUserGetsClientKeyOnRequest(t *testing.T) {
+	s, ts := newTestServer(t)
+	pair := func(body string) map[string]string {
+		resp := mustPostUA(t, ts.URL+"/api", body, tvUserAgent)
+		defer resp.Body.Close()
+		var out []map[string]map[string]string
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || len(out) != 1 || out[0]["success"] == nil {
+			t.Fatalf("pairing %s failed: %v %v", body, err, out)
+		}
+		return out[0]["success"]
+	}
+
+	plain := pair(`{"devicetype":"65OLED806/12"}`)
+	if plain["clientkey"] != "" {
+		t.Fatalf("clientkey issued unasked: %v", plain)
+	}
+	keyed := pair(`{"devicetype":"65OLED806/12","generateclientkey":true}`)
+
+	if keyed["username"] != plain["username"] {
+		t.Fatalf("username changed: %q then %q", plain["username"], keyed["username"])
+	}
+	if len(keyed["clientkey"]) != 32 {
+		t.Fatalf("no clientkey for the existing user: %v", keyed)
+	}
+	if _, ok := s.cfg.PSKForUser(keyed["username"]); !ok {
+		t.Fatal("no PSK stored for the user")
+	}
+}
+
+// The TV polls POST /api rapidly: concurrent polls must end with one user.
+func TestPairing_concurrentPollsMintOneUser(t *testing.T) {
+	s, ts := newTestServer(t)
+	const polls = 16
+	names := make(chan string, polls)
+	for range polls {
+		go func() {
+			// No t.Fatal off the test goroutine: a failed poll reports "".
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api", strings.NewReader(`{"devicetype":"65OLED806/12","generateclientkey":true}`))
+			req.Header.Set("User-Agent", tvUserAgent)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				names <- ""
+				return
+			}
+			defer resp.Body.Close()
+			var out []map[string]map[string]string
+			if json.NewDecoder(resp.Body).Decode(&out) != nil || len(out) != 1 {
+				names <- ""
+				return
+			}
+			names <- out[0]["success"]["username"]
+		}()
+	}
+	first := <-names
+	if first == "" {
+		t.Fatal("a pairing poll failed")
+	}
+	for range polls - 1 {
+		if got := <-names; got != first {
+			t.Errorf("poll answered with user %q, another with %q", got, first)
+		}
+	}
+	if got := len(s.cfg.APIUsersSnapshot()); got != 1 {
+		t.Fatalf("%d users minted, want 1", got)
+	}
+}
+
+// Debug logging reads the body to log it; the handler must still get all of it.
+func TestDebugLog_passesTheWholeBodyOn(t *testing.T) {
+	s, ts := newTestServer(t)
+	s.Debug = true
+	p := &fanoutProvider{lights: map[string]any{"1": map[string]any{}}}
+	s.SetLightProvider(p)
+	user := pairTV(t, ts)
+
+	// Valid JSON whose closing brace sits past the 4096 bytes the log keeps.
+	body := `{"bri":200,"pad":"` + strings.Repeat("x", 5000) + `"}`
+	mustPut(t, ts.URL+"/api/"+user+"/groups/1/action", body).Body.Close()
+
+	if p.got["1"]["bri"] != float64(200) {
+		t.Fatalf("light 1 state = %v, want bri 200 from the untruncated body", p.got["1"])
+	}
+}
+
+// A group action that drives lights counts as Ambilight activity, so the idle-off
+// monitor arms for a TV that never writes per light.
+func TestGroupAction_stampsActivity(t *testing.T) {
+	s, ts := newTestServer(t)
+	s.SetLightProvider(&fanoutProvider{lights: map[string]any{"1": map[string]any{}}})
+	user := pairTV(t, ts)
+	if !s.LastActivity().IsZero() {
+		t.Fatalf("activity stamped before any write: %v", s.LastActivity())
+	}
+
+	mustPut(t, ts.URL+"/api/"+user+"/groups/1/action", `{"on":true}`).Body.Close()
+
+	if s.LastActivity().IsZero() {
+		t.Fatal("group action did not stamp the activity time")
+	}
+}
+
 // A Hue client parses every body as JSON, so an unrouted /api path, an
 // unsupported method or an unknown user must produce a CLIP error, never Go's
 // plain-text 404/405.
@@ -815,6 +943,9 @@ func TestUnknownAPIPath_returnsCLIPErrorJSON(t *testing.T) {
 		{http.MethodGet, "/api/" + user + "/nosuchthing", 3, "/nosuchthing"},
 		{http.MethodDelete, "/api/" + user + "/lights/1", 4, "/lights/1"},
 		{http.MethodGet, "/api/not-paired/config", 1, "/not-paired/config"},
+		// An unrouted POST is no pairing request.
+		{http.MethodPost, "/api/" + user + "/lights", 4, "/lights"},
+		{http.MethodPost, "/api/" + user + "/scenes", 4, "/scenes"},
 	}
 	for _, c := range cases {
 		req, _ := http.NewRequest(c.method, ts.URL+c.path, strings.NewReader("{}"))

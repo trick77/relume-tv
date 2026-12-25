@@ -232,3 +232,149 @@ func TestSetPro_DoesNotClobberEntConfigID(t *testing.T) {
 		t.Fatalf("LoadEntConfigID = %q, want cfg-uuid (clobbered by SetPro)", got)
 	}
 }
+
+// A failed first write must leave the setup uncommitted, so the caller can
+// commit again: latching persist before the write lost the pairing on restart.
+func TestCommit_failedWriteStaysUncommittedAndRetries(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sub")
+	path := filepath.Join(dir, "relume-tv.json")
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// A regular file where the config directory belongs makes the write fail.
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatalf("blocker: %v", err)
+	}
+
+	if err := c.Commit(); err == nil {
+		t.Fatal("Commit succeeded although the directory cannot be created")
+	}
+	if c.Committed() {
+		t.Fatal("Committed() is true after a failed write")
+	}
+
+	if err := os.Remove(dir); err != nil {
+		t.Fatalf("remove blocker: %v", err)
+	}
+	if err := c.Commit(); err != nil {
+		t.Fatalf("second Commit: %v", err)
+	}
+	if !c.Committed() {
+		t.Fatal("not committed after a successful retry")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("config file missing after the retry: %v", err)
+	}
+}
+
+func TestLoad_rejectsUnusableSerial(t *testing.T) {
+	for _, body := range []string{`{}`, `{"identity":{"serial":"abc"}}`, `{"identity":{"serial":"zzzzzzzzzzzz"}}`} {
+		path := filepath.Join(t.TempDir(), "relume-tv.json")
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "serial") {
+			t.Errorf("Load(%s) error = %v, want a serial error", body, err)
+		}
+	}
+}
+
+func TestLoad_dropsNullAPIUser(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "relume-tv.json")
+	body := `{"identity":{"serial":"0123456789ab"},"apiUsers":{"ghost":null,"tv":{"username":"tv","deviceType":"TV#x"}}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.HasAPIUser("ghost") {
+		t.Error("null user kept")
+	}
+	if _, ok := c.PSKForUser("ghost"); ok {
+		t.Error("PSK for a null user")
+	}
+	if !c.HasAPIUser("tv") {
+		t.Error("valid user dropped")
+	}
+}
+
+func newToken(prefix string) func() string {
+	n := 0
+	return func() string { n++; return prefix + string(rune('0'+n)) }
+}
+
+func TestEnsureAPIUser_idempotentPerDeviceType(t *testing.T) {
+	c, _ := Load(filepath.Join(t.TempDir(), "relume-tv.json"))
+	user, key := newToken("user"), newToken("KEY")
+
+	first, created, err := c.EnsureAPIUser("TV#x", false, user, key)
+	if err != nil || !created || first.ClientKey != "" {
+		t.Fatalf("first = %+v created=%v err=%v", first, created, err)
+	}
+	again, created, err := c.EnsureAPIUser("TV#x", false, user, key)
+	if err != nil || created || again.Username != first.Username {
+		t.Fatalf("second = %+v created=%v err=%v, want the first user", again, created, err)
+	}
+
+	// The same client now asks for a clientkey: it gets one on its existing user,
+	// and keeps it on the next poll.
+	keyed, created, err := c.EnsureAPIUser("TV#x", true, user, key)
+	if err != nil || created || keyed.Username != first.Username || keyed.ClientKey == "" {
+		t.Fatalf("keyed = %+v created=%v err=%v", keyed, created, err)
+	}
+	stable, _, _ := c.EnsureAPIUser("TV#x", true, user, key)
+	if stable.ClientKey != keyed.ClientKey {
+		t.Fatalf("clientkey changed between polls: %q then %q", keyed.ClientKey, stable.ClientKey)
+	}
+
+	other, created, _ := c.EnsureAPIUser("TV#y", true, user, key)
+	if !created || other.Username == first.Username {
+		t.Fatalf("other devicetype = %+v created=%v, want a new user", other, created)
+	}
+}
+
+// The DTLS handshake looks a user's key up while a pairing poll adds one: the
+// stored user must not change under the reader (run with -race).
+func TestEnsureAPIUser_addingAKeyDoesNotRaceTheKeyLookup(t *testing.T) {
+	c, _ := Load(filepath.Join(t.TempDir(), "relume-tv.json"))
+	first, _, err := c.EnsureAPIUser("TV#x", false, newToken("user"), newToken("KEY"))
+	if err != nil {
+		t.Fatalf("EnsureAPIUser: %v", err)
+	}
+	start, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		<-start
+		for range 1000 {
+			c.PSKForUser(first.Username)
+		}
+	}()
+	close(start)
+	if _, _, err := c.EnsureAPIUser("TV#x", true, newToken("user"), func() string { return "aabb" }); err != nil {
+		t.Fatalf("EnsureAPIUser with key: %v", err)
+	}
+	<-done
+	if key, ok := c.PSKForUser(first.Username); !ok || len(key) != 2 {
+		t.Fatalf("PSK = %x, %v; want the new key", key, ok)
+	}
+}
+
+// With two users for one devicetype already on file, every poll answers with
+// the same one.
+func TestEnsureAPIUser_duplicatesAnswerStably(t *testing.T) {
+	c, _ := Load(filepath.Join(t.TempDir(), "relume-tv.json"))
+	for _, name := range []string{"b", "a", "c"} {
+		if err := c.AddAPIUser(&APIUser{Username: name, DeviceType: "TV#x"}); err != nil {
+			t.Fatalf("AddAPIUser: %v", err)
+		}
+	}
+	for range 20 {
+		u, created, err := c.EnsureAPIUser("TV#x", false, newToken("u"), newToken("K"))
+		if err != nil || created || u.Username != "a" {
+			t.Fatalf("got %+v created=%v err=%v, want user a", u, created, err)
+		}
+	}
+}
