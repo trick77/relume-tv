@@ -78,8 +78,9 @@ type Snapshot struct {
 	// long-resolved fault does not leave a permanent warning.
 	LastForwardErr string `json:"lastForwardErr,omitempty"`
 	// SmoothingTauMs is the DTLS-path easing time constant in ms (a fixed config knob).
-	// The Stream card's jitter tooltip reads it so the explanation stays accurate.
-	SmoothingTauMs int `json:"smoothingTauMs,omitempty"`
+	// The Stream card's jitter tooltip reads it so the explanation stays accurate. Always
+	// sent: 0 means easing off, which the UI must tell from a missing field.
+	SmoothingTauMs int `json:"smoothingTauMs"`
 	// JitterInBri / JitterSentBri are the latest per-window max brightness jump (16-bit,
 	// 0–65535) on the incoming TV stream vs relume-tv's smoothed sent stream. The UI shows
 	// the reduction (1 − sent/in). Both 0 when not streaming to the Pro over DTLS, so the
@@ -91,7 +92,7 @@ type Snapshot struct {
 	// tooltip detail only when MedianWindow > 1. SpikesSuppressed is the latest per-window
 	// count of crass spikes the filter dropped.
 	MedianWindow     int `json:"medianWindow,omitempty"`
-	MedianThreshold  int `json:"medianThreshold,omitempty"`
+	MedianThreshold  int `json:"medianThreshold"` // always sent: 0 is a valid threshold
 	SpikesSuppressed int `json:"spikesSuppressed,omitempty"`
 
 	// --- Setup wizard state (the frontend renders the wizard from these until the
@@ -304,12 +305,24 @@ func BuildSnapshot(src StateSource) Snapshot {
 			}
 			if st != nil {
 				lv.On, _ = st["on"].(bool)
-				if b, ok := st["bri"].(float64); ok {
+				// The provider hands over its translated map as is (bri int, xy
+				// []float64); a JSON-decoded one carries float64 and []any.
+				switch b := st["bri"].(type) {
+				case int:
+					lv.Bri = b
+				case float64:
 					lv.Bri = int(b)
 				}
-				if xy, ok := st["xy"].([]any); ok && len(xy) == 2 {
-					lv.X, _ = xy[0].(float64)
-					lv.Y, _ = xy[1].(float64)
+				switch xy := st["xy"].(type) {
+				case []float64:
+					if len(xy) == 2 {
+						lv.X, lv.Y = xy[0], xy[1]
+					}
+				case []any:
+					if len(xy) == 2 {
+						lv.X, _ = xy[0].(float64)
+						lv.Y, _ = xy[1].(float64)
+					}
 				}
 			}
 			if _, d := driven[id]; d {

@@ -23,11 +23,14 @@ func (f fakeSource) TVClients() []string            { return []string{"Ambilight
 func (f fakeSource) ModeInfo() (string, bool, bool) { return "entertainment", true, false }
 func (f fakeSource) BridgeName() string             { return "Philips Hue - 2C4D54" }
 func (f fakeSource) LastActivity() time.Time        { return time.Time{} }
+
+// The state carries the types translate.LightsV1 produces (bri int, xy []float64),
+// which is what the provider hands the UI.
 func (f fakeSource) LightsV1() (map[string]any, bool) {
 	return map[string]any{
 		"1": map[string]any{
 			"name":  "Sofa",
-			"state": map[string]any{"on": !f.proOff, "bri": float64(200), "xy": []any{0.5, 0.4}},
+			"state": map[string]any{"on": !f.proOff, "bri": 200, "xy": []float64{0.5, 0.4}},
 		},
 	}, true
 }
