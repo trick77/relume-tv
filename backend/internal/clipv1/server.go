@@ -284,7 +284,10 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /description.xml", s.handleDescription)
 	mux.HandleFunc("POST /api", s.handlePairing)
-	mux.HandleFunc("POST /api/", s.handlePairing) // some clients append a trailing "/"
+	// Some clients append a trailing "/". {$} pins the pattern to exactly that
+	// path: a bare "POST /api/" is a subtree and would route every unrouted POST
+	// below it into pairing.
+	mux.HandleFunc("POST /api/{$}", s.handlePairing)
 	mux.HandleFunc("GET /api/config", s.handleShortConfig)
 	mux.HandleFunc("GET /config", s.handleShortConfig)
 	mux.HandleFunc("GET /api/{user}/config", s.handleConfig)
@@ -334,8 +337,14 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		if s.Debug {
 			var body []byte
 			if r.Body != nil {
-				body, _ = io.ReadAll(io.LimitReader(r.Body, 4096))
-				r.Body = io.NopCloser(bytes.NewReader(body))
+				// Only the first 4096 bytes are logged; the handler still gets the
+				// whole body, the logged prefix followed by the unread rest.
+				rest := r.Body
+				body, _ = io.ReadAll(io.LimitReader(rest, 4096))
+				r.Body = struct {
+					io.Reader
+					io.Closer
+				}{io.MultiReader(bytes.NewReader(body), rest), rest}
 			}
 			s.log.Info("http rx",
 				"method", r.Method,
@@ -633,40 +642,28 @@ func (s *Server) handlePairing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Idempotent: the TV polls POST /api rapidly; return the existing credentials
-	// for a devicetype instead of minting (and persisting) a new user each time.
-	if existing, ok := s.cfg.APIUserByDeviceType(req.DeviceType); ok {
-		success := map[string]string{"username": existing.Username}
-		if existing.ClientKey != "" {
-			success["clientkey"] = existing.ClientKey
-		}
-		writeJSON(w, []map[string]any{{"success": success}})
-		return
-	}
-
-	// Accept the TV's first pairing immediately. relume-tv always auto-accepts, so there
-	// is no link-button wait to emulate; returning 101 here only makes the TV retry
-	// POST /api in a tight loop until it succeeds (it polls for ~30s), which is pure
-	// request spam for no benefit.
-
-	username := randomHex(16) // 32 characters
-	user := &config.APIUser{Username: username, DeviceType: req.DeviceType}
-
-	success := map[string]string{"username": username}
-	if req.GenerateClientKey {
-		ck := strings.ToUpper(randomHex(16))
-		user.ClientKey = ck
-		success["clientkey"] = ck
-	}
-	if err := s.cfg.AddAPIUser(user); err != nil {
+	// Idempotent: the TV polls POST /api rapidly; the existing credentials for a
+	// devicetype are returned instead of minting (and persisting) a new user each
+	// time. A first pairing is accepted immediately: relume-tv always auto-accepts,
+	// so there is no link-button wait to emulate; returning 101 here only makes the
+	// TV retry POST /api in a tight loop until it succeeds (it polls for ~30s).
+	user, created, err := s.cfg.EnsureAPIUser(req.DeviceType, req.GenerateClientKey,
+		func() string { return randomHex(16) }, // 32 characters
+		func() string { return strings.ToUpper(randomHex(16)) })
+	if err != nil {
 		s.log.ErrorContext(r.Context(), "saving paired user failed", logging.Err(err))
 		writeError(w, 901, "/", "internal error")
 		return
 	}
-	s.log.Info("TV paired", "user", config.MaskToken(username), "entertainment", req.GenerateClientKey)
-
+	success := map[string]string{"username": user.Username}
+	if user.ClientKey != "" {
+		success["clientkey"] = user.ClientKey
+	}
+	if created {
+		s.log.Info("TV paired", "user", config.MaskToken(user.Username), "entertainment", req.GenerateClientKey)
+	}
 	writeJSON(w, []map[string]any{{"success": success}})
-	if s.OnPair != nil {
+	if created && s.OnPair != nil {
 		s.OnPair()
 	}
 }
@@ -1119,6 +1116,12 @@ func (s *Server) handleGroupAction(w http.ResponseWriter, r *http.Request) {
 			}
 			s.ForwardLight(v1id, action)
 			forwarded++
+		}
+		// A group action that reached lights is Ambilight activity like a per-light
+		// write: without the stamp the idle-off monitor never arms for a TV that
+		// drives by group action only.
+		if forwarded > 0 {
+			s.recordWriteTime()
 		}
 	}
 	switch {
