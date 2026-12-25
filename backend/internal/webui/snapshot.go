@@ -43,6 +43,7 @@ type Snapshot struct {
 	Mode         string      `json:"mode"`
 	DTLSStreamUp bool        `json:"dtlsStreamUp"`
 	Fallback     bool        `json:"fallback"`
+	ForwardPath  string      `json:"forwardPath"` // relume-tv→Pro: "dtls" | "rest"; DTLSStreamUp is TV→relume-tv
 	BridgeName   string      `json:"bridgeName"`
 	LastActivity string      `json:"lastActivity"`
 	Lights       []LightView `json:"lights"`
@@ -138,6 +139,8 @@ type StateSource interface {
 	ProInfo() (paired bool, name, host, bridgeID string, certPinned bool)
 	TVClients() []string
 	ModeInfo() (mode string, dtlsUp, fallback bool)
+	// ForwardPath is the live path to the Pro, "dtls" or "rest".
+	ForwardPath() string
 	BridgeName() string
 	LastActivity() time.Time
 	LightsV1() (map[string]any, bool)
@@ -236,6 +239,7 @@ func BuildSnapshot(src StateSource) Snapshot {
 		Mode:            mode,
 		DTLSStreamUp:    dtlsUp,
 		Fallback:        fallback,
+		ForwardPath:     src.ForwardPath(),
 		BridgeName:      src.BridgeName(),
 		LastActivity:    rfc3339(src.LastActivity()),
 		Lights:          []LightView{},
@@ -275,11 +279,12 @@ func BuildSnapshot(src StateSource) Snapshot {
 		// TV is paired but not currently driving (off / Ambilight idle). Don't claim
 		// "Active" — relume-tv is just standing by.
 		s.Health = "idle"
-	case mode == "entertainment" && dtlsUp && !fallback:
+	case mode == "entertainment" && dtlsUp && !fallback && s.ForwardPath == "dtls":
 		s.Health = "streaming-pro"
-	case mode == "entertainment" && fallback:
-		// B: the TV activated a stream but relume-tv could not drive the Pro over DTLS,
-		// so it reverted to REST-follow. A degraded state worth flagging distinctly.
+	case mode == "entertainment" && (fallback || dtlsUp):
+		// B: the TV activated a stream but relume-tv does not drive the Pro over DTLS: it
+		// reverted to REST-follow, or the TV streams and the Pro's side is not up. A
+		// degraded state worth flagging distinctly.
 		s.Health = "entertainment-fallback"
 	default:
 		// Driving the lights over per-light REST writes. Two non-degraded ways to
