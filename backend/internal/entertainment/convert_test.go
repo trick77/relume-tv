@@ -38,3 +38,34 @@ func TestToHueV1State_XY(t *testing.T) {
 		t.Fatalf("rgb bri out of range: %d", bri)
 	}
 }
+
+// On the REST path a saturated colour must be as bright as on the DTLS path, where
+// a full-scale component drives the lamp at full power. Luminance put blue at 6.
+func TestToHueV1State_RGB_saturatedColoursAreFullBrightness(t *testing.T) {
+	for name, c := range map[string]huestream.Channel{
+		"red":   {A: 0xFFFF},
+		"green": {B: 0xFFFF},
+		"blue":  {C: 0xFFFF},
+		"white": {A: 0xFFFF, B: 0xFFFF, C: 0xFFFF},
+	} {
+		if bri := ToHueV1State(huestream.ColorSpaceRGB, c)["bri"]; bri != 254 {
+			t.Errorf("full-scale %s: bri = %v, want 254", name, bri)
+		}
+	}
+	// Half-scale blue is half as bright, not near black.
+	half := ToHueV1State(huestream.ColorSpaceRGB, huestream.Channel{C: 0x8000})["bri"].(int)
+	if half < 120 || half > 135 {
+		t.Errorf("half-scale blue: bri = %d, want about 127", half)
+	}
+}
+
+// Black carries no colour: minimum brightness and no xy, never the out-of-gamut (0,0).
+func TestToHueV1State_RGB_blackSendsNoColour(t *testing.T) {
+	st := ToHueV1State(huestream.ColorSpaceRGB, huestream.Channel{})
+	if _, has := st["xy"]; has {
+		t.Errorf("black frame carries xy %v", st["xy"])
+	}
+	if st["bri"] != 1 || st["on"] != true {
+		t.Errorf("black frame state = %v, want on at bri 1", st)
+	}
+}

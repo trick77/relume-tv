@@ -354,14 +354,7 @@ func brightness(colorSpace uint8, c huestream.Channel) uint32 {
 	if colorSpace == huestream.ColorSpaceXY {
 		return uint32(c.C)
 	}
-	m := c.A
-	if c.B > m {
-		m = c.B
-	}
-	if c.C > m {
-		m = c.C
-	}
-	return uint32(m)
+	return uint32(maxComponent(c))
 }
 
 func absDiff(a, b uint32) uint32 {

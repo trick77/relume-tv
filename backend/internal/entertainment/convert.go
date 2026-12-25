@@ -16,11 +16,23 @@ func ToHueV1State(colorSpace uint8, c huestream.Channel) map[string]any {
 		state["xy"] = []float64{u16ToUnit(c.A), u16ToUnit(c.B)}
 		state["bri"] = scaleBri(c.C)
 	default: // RGB
-		x, y, bri := rgbToXYBri(u16ToUnit(c.A), u16ToUnit(c.B), u16ToUnit(c.C))
-		state["xy"] = []float64{x, y}
-		state["bri"] = bri
+		// Black has no chromaticity: no xy then, so the light keeps its colour at
+		// minimum brightness rather than being sent the out-of-gamut (0,0).
+		if x, y, ok := rgbToXY(u16ToUnit(c.A), u16ToUnit(c.B), u16ToUnit(c.C)); ok {
+			state["xy"] = []float64{x, y}
+		}
+		// Brightness is the strongest component, as on the DTLS path, where a
+		// full-scale blue drives the lamp at full power. The luminance Y would
+		// put the same blue at bri 6 of 254: saturated scenes went almost dark
+		// on the REST path.
+		state["bri"] = scaleBri(maxComponent(c))
 	}
 	return state
+}
+
+// maxComponent is the largest of a channel's three 16-bit values.
+func maxComponent(c huestream.Channel) uint16 {
+	return max(c.A, c.B, c.C)
 }
 
 // u16ToUnit maps a 16-bit value to 0..1.
@@ -38,9 +50,9 @@ func scaleBri(v uint16) int {
 	return bri
 }
 
-// rgbToXYBri converts linearizable sRGB (0..1) to CIE xy plus a v1 brightness
-// (1..254) from the luminance, using Philips Hue's Wide-RGB D65 matrix.
-func rgbToXYBri(r, g, b float64) (x, y float64, bri int) {
+// rgbToXY converts linearizable sRGB (0..1) to CIE xy, using Philips Hue's Wide-RGB
+// D65 matrix. ok is false for black, which has no chromaticity.
+func rgbToXY(r, g, b float64) (x, y float64, ok bool) {
 	gamma := func(c float64) float64 {
 		if c > 0.04045 {
 			return math.Pow((c+0.055)/1.055, 2.4)
@@ -53,11 +65,7 @@ func rgbToXYBri(r, g, b float64) (x, y float64, bri int) {
 	Z := r*0.0 + g*0.053077 + b*1.035763
 	sum := X + Y + Z
 	if sum == 0 {
-		return 0, 0, 1
+		return 0, 0, false
 	}
-	bri = int(Y*253.0) + 1
-	if bri > 254 {
-		bri = 254
-	}
-	return X / sum, Y / sum, bri
+	return X / sum, Y / sum, true
 }
