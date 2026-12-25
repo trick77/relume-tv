@@ -125,9 +125,21 @@ const defaultDTLSFallbackTimeout = 5 * time.Second
 
 // New creates the CLIP-v1 server.
 func New(cfg *config.Config, advIP string, httpPort int, log *slog.Logger) *Server {
-	return &Server{cfg: cfg, advIP: advIP, httpPort: httpPort, log: log, started: time.Now().UTC(),
+	s := &Server{cfg: cfg, advIP: advIP, httpPort: httpPort, log: log, started: time.Now().UTC(),
 		activity: newActivityTracker(log),
 		stream:   newStreamState(defaultDTLSFallbackTimeout)}
+	if ids := cfg.LoadEntGroupLights(); len(ids) > 0 {
+		s.reqMembers = memberSet(ids)
+	}
+	return s
+}
+
+func memberSet(v1ids []uint16) map[uint16]bool {
+	m := make(map[uint16]bool, len(v1ids))
+	for _, id := range v1ids {
+		m[id] = true
+	}
+	return m
 }
 
 // SetDTLSFallbackTimeout overrides how long relume-tv waits for the TV's DTLS stream
@@ -252,18 +264,19 @@ func parseGroupLights(body []byte) (v1ids []uint16, ok bool) {
 	return v1ids, true
 }
 
-// setRequestedMembers records the TV's entertainment-group light subset and pushes
-// it to the streamer (OnGroupMembers) so the Pro config is restricted to it.
+// setRequestedMembers records the TV's entertainment-group light subset, persists it
+// for the next start and pushes it to the streamer (OnGroupMembers) so the Pro config
+// is restricted to it.
 func (s *Server) setRequestedMembers(v1ids []uint16) {
-	m := make(map[uint16]bool, len(v1ids))
-	for _, id := range v1ids {
-		m[id] = true
-	}
+	m := memberSet(v1ids)
 	s.reqMu.Lock()
 	s.reqMembers = m
 	s.reqMu.Unlock()
 	if s.OnGroupMembers != nil {
 		s.OnGroupMembers(v1ids)
+	}
+	if err := s.cfg.SaveEntGroupLights(v1ids); err != nil {
+		s.log.Warn("persisting the entertainment group's light subset failed", logging.Err(err))
 	}
 }
 

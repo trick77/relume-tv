@@ -735,6 +735,21 @@ func TestCreateGroup_lightGroupPOSTDoesNotClobberEntertainmentSubset(t *testing.
 	}
 }
 
+// The TV declares its subset once and afterwards only re-activates the stream, so a
+// restarted server must still know it.
+func TestCreateGroup_subsetSurvivesARestart(t *testing.T) {
+	s, ts := newTestServer(t)
+	user := pairTV(t, ts)
+	mustPost(t, ts.URL+"/api/"+user+"/groups", `{"lights":["4","3"],"type":"Entertainment","class":"TV"}`).Body.Close()
+
+	restarted := New(s.cfg, "10.0.0.5", 80, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if !restarted.AllowsMember(3) || !restarted.AllowsMember(4) || restarted.AllowsMember(9) {
+		t.Fatalf("after a restart: 3=%v 4=%v 9=%v, want true/true/false",
+			restarted.AllowsMember(3), restarted.AllowsMember(4), restarted.AllowsMember(9))
+	}
+}
+
 // A per-light REST write to an off-zone light must be dropped: it must neither reach
 // the Pro (so the light stays dark) nor taint the ControlledSet the restart/idle turn-off
 // targets, nor advance LastActivity (else the idle-off never fires). The TV still gets a
