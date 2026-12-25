@@ -408,7 +408,7 @@ func runServe(opts serveOptions) error {
 	// (a pure renderer) and headless operation (logs every transition), and triggers the
 	// one-shot config Commit() when the first TV data flows (step 6). active() reuses the
 	// same windowed "TV driving lights right now" signal the UI shows. Always created so
-	// uiSource can read it; on a committed install it starts at stepDone (dashboard).
+	// uiSource can read it; on a finished install it starts at stepDone (dashboard).
 	setup := newSetupStatus(cfg, func() bool { return len(liveColors.DrivenV1IDs()) > 0 }, cfg.Commit, log.With("area", "setup"))
 	// The TV re-fetches /description.xml after a reboot — the step-2 signal. Wired in both
 	// UI and headless modes (markTVDescriptorSeen only latches while step 2 is active).
@@ -452,6 +452,11 @@ func runServe(opts serveOptions) error {
 		// turns the currently-driven Ambilight bulbs off first.
 		// Keep the already-paired Pro reachable across reboots / IP changes.
 		w := newProWatcher(cfg, iface, clip, controlled, liveColors, proStats, opts.skipTLS, log)
+		// Pro paired but no TV: the wizard runs, and only this watcher can move it past
+		// the power-cycle steps.
+		if setup.InProgress() {
+			w.driveSetup(setup)
+		}
 		go w.run(ctx)
 	}
 
@@ -925,8 +930,7 @@ func autoPairPro(ctx context.Context, cfg *config.Config, iface *net.Interface, 
 	// setup.setReachable each tick so steps 3 and 5 advance. Faster cadence than the
 	// steady-state watcher so the power-cycle transitions feel responsive.
 	w := newProWatcher(cfg, iface, clip, controlled, live, stats, skipTLS, log)
-	w.interval = setupWatcherInterval
-	w.onReachable = setup.setReachable
+	w.driveSetup(setup)
 	go w.run(ctx)
 }
 
