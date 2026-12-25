@@ -114,6 +114,9 @@ func dnsQuestionNames(msg []byte) []string {
 	return names
 }
 
+// maxNameLen is the longest DNS name on the wire (RFC 1035, 2.3.4).
+const maxNameLen = 255
+
 // readName reads a (possibly compressed) DNS name starting at offset off.
 func readName(msg []byte, off int) (string, int, bool) {
 	var labels []string
@@ -123,6 +126,10 @@ func readName(msg []byte, off int) (string, int, bool) {
 	// each other and spin this loop forever on untrusted multicast input. A valid name
 	// can never need more jumps than there are bytes in the message.
 	jumps := 0
+	// Bound the name itself too: a pointer back into a run of labels re-reads the
+	// run on every jump, so the jump bound alone lets one datagram build len(msg)/2
+	// labels len(msg) times over. No DNS name is longer than 255 bytes.
+	nameLen := 0
 	for off < len(msg) {
 		l := int(msg[off])
 		switch {
@@ -147,6 +154,9 @@ func readName(msg []byte, off int) (string, int, bool) {
 			jumped = true
 		default:
 			if off+1+l > len(msg) {
+				return "", off, false
+			}
+			if nameLen += 1 + l; nameLen > maxNameLen {
 				return "", off, false
 			}
 			labels = append(labels, string(msg[off+1:off+1+l]))
