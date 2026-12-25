@@ -71,11 +71,25 @@ func Discover(excludeBridgeID string, iface *net.Interface, log *slog.Logger) ([
 	// Query() has returned, so nothing sends on entries anymore — safe to close
 	// and drain whatever is buffered.
 	close(entries)
+	return bridgesFrom(entries, excludeBridgeID), nil
+}
 
+// hueInstanceSuffix ends the instance name of every _hue._tcp answer.
+const hueInstanceSuffix = "." + hueServiceName + "." + mdnsDomain + "."
+
+// bridgesFrom turns the drained mDNS entries into bridges, one per bridgeid. The
+// library hands over every complete record set it sees on the socket during the
+// query window, whatever the service (an AirPlay device, a printer), so anything
+// that is not a _hue._tcp instance is dropped: counted as a bridge it would cost a
+// model lookup with its timeout and turn "no bridge found" into "bridge unreachable".
+func bridgesFrom(entries <-chan *mdns.ServiceEntry, excludeBridgeID string) []DiscoveredBridge {
 	seen := map[string]bool{}
 	var out []DiscoveredBridge
 	for e := range entries {
 		if e.AddrV4 == nil {
+			continue
+		}
+		if !strings.HasSuffix(strings.ToLower(e.Name), hueInstanceSuffix) {
 			continue
 		}
 		ip := e.AddrV4.String()
@@ -93,7 +107,7 @@ func Discover(excludeBridgeID string, iface *net.Interface, log *slog.Logger) ([
 		seen[key] = true
 		out = append(out, DiscoveredBridge{ID: bridgeID, InternalIPAddress: ip, Port: e.Port, ModelID: modelID})
 	}
-	return out, nil
+	return out
 }
 
 // parseHueTXT extracts the bridgeid and modelid from a Hue bridge's mDNS TXT record
