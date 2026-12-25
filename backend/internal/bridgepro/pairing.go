@@ -2,12 +2,17 @@ package bridgepro
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/trick77/relume-tv/internal/config"
 	"github.com/trick77/ship/kit/run"
 )
+
+// ErrPairingStalled ends a link-button wait whose attempts keep failing for another
+// reason than the unpressed button.
+var ErrPairingStalled = errors.New("hue bridge pro does not answer the pairing request")
 
 // Pairer completes the Hue Bridge Pro pairing handshake on an already-pinned config
 // shell (Host + CertSHA256 set, no keys yet). It polls Pair until the user taps the
@@ -25,6 +30,10 @@ type Pairer struct {
 	DeviceType string
 	// Interval is the delay between link-button poll attempts.
 	Interval time.Duration
+	// FailLimit is how many attempts in a row may fail for another reason than the
+	// unpressed button (connection refused, pin mismatch, unparseable answer) before
+	// the wait gives up with that error. 0 never gives up.
+	FailLimit int
 
 	pair    func(pro *config.BridgePro, deviceType string) (*PairResult, error)
 	capture func(pro *config.BridgePro)
@@ -36,6 +45,7 @@ func NewPairer(deviceType string) *Pairer {
 	return &Pairer{
 		DeviceType: deviceType,
 		Interval:   3 * time.Second,
+		FailLimit:  5,
 		pair: func(pro *config.BridgePro, deviceType string) (*PairResult, error) {
 			return Pair(HTTPClientFor(pro), pro.Host, deviceType)
 		},
@@ -50,9 +60,15 @@ func NewPairer(deviceType string) *Pairer {
 // WaitForLinkButton polls until pairing succeeds, ctx is cancelled, or — when
 // deadline is non-zero — the deadline passes. On success it mutates pro in place
 // (AppKey, ClientKey, Name, BridgeID) and returns it. onAttempt, if set, is called
-// after each failed attempt with the zero-based attempt index, for progress output
-// (a periodic log line in serve, a "." in setup).
-func (p *Pairer) WaitForLinkButton(ctx context.Context, pro *config.BridgePro, deadline time.Time, onAttempt func(attempt int)) (*config.BridgePro, error) {
+// after each failed attempt with the zero-based attempt index and its error, for
+// progress output.
+//
+// Only ErrLinkButton means "keep waiting for the tap". Any other failure counts
+// toward FailLimit, and the wait then returns it wrapped in ErrPairingStalled: the
+// Pro moved to another address or changed its certificate, and polling the pinned
+// shell would never succeed. The caller discovers and pins again.
+func (p *Pairer) WaitForLinkButton(ctx context.Context, pro *config.BridgePro, deadline time.Time, onAttempt func(attempt int, err error)) (*config.BridgePro, error) {
+	failures := 0
 	for attempt := 0; ; attempt++ {
 		res, err := p.pair(pro, p.DeviceType)
 		if err == nil {
@@ -64,8 +80,13 @@ func (p *Pairer) WaitForLinkButton(ctx context.Context, pro *config.BridgePro, d
 		if !deadline.IsZero() && !time.Now().Before(deadline) {
 			return nil, fmt.Errorf("pairing failed (press the Hue Bridge Pro link button in time): %w", err)
 		}
+		if errors.Is(err, ErrLinkButton) {
+			failures = 0
+		} else if failures++; p.FailLimit > 0 && failures >= p.FailLimit {
+			return nil, fmt.Errorf("%w after %d attempts: %w", ErrPairingStalled, failures, err)
+		}
 		if onAttempt != nil {
-			onAttempt(attempt)
+			onAttempt(attempt, err)
 		}
 		if !run.Sleep(ctx, p.Interval) {
 			return nil, ctx.Err()

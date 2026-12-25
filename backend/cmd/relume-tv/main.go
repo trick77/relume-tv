@@ -845,7 +845,72 @@ func autoPairPro(ctx context.Context, cfg *config.Config, iface *net.Interface, 
 	discover := func() ([]bridgepro.DiscoveredBridge, error) {
 		return bridgepro.Discover(cfg.Identity.BridgeID(), iface, log)
 	}
-	var host, discoveryID string
+	// Discover, pin, wait for the tap: a failure in a later stage starts over at
+	// discovery, since the address and the certificate found earlier are what went
+	// stale (a new DHCP lease, a replugged bridge).
+	var paired *config.BridgePro
+	for paired == nil {
+		host, discoveryID, ok := discoverProForPairing(ctx, discover, setup, log)
+		if !ok {
+			return // ctx cancelled
+		}
+		pro, ferr := pinProShell(host, discoveryID, skipTLS, bridgepro.FetchLeafFingerprint)
+		if ferr != nil {
+			log.Warn("hue bridge pro not paired yet, cannot reach it to pin its certificate, power the hue bridge pro on, retrying", "host", host, logging.Err(ferr))
+			if !run.Sleep(ctx, 15*time.Second) {
+				return
+			}
+			continue
+		}
+		if pro.CertSHA256 != "" {
+			log.Info("hue bridge pro certificate pinned", "cert_sha256", pro.CertSHA256)
+		}
+
+		log.Info("waiting for the hue bridge pro link button, TAP it now", "host", host)
+		p, perr := bridgepro.NewPairer("relume-tv#"+hostname()).
+			WaitForLinkButton(ctx, pro, time.Time{}, func(attempt int, err error) {
+				switch {
+				case !errors.Is(err, bridgepro.ErrLinkButton):
+					// Not the unpressed button: say what failed, never "TAP it".
+					log.Warn("hue bridge pro pairing request failed, retrying", "host", host, logging.Err(err))
+				case attempt%6 == 0:
+					log.Info("still waiting for the hue bridge pro link button, TAP it", "host", host)
+				}
+			})
+		switch {
+		case perr == nil:
+			paired = p
+		case ctx.Err() != nil:
+			return
+		default:
+			log.Warn("hue bridge pro stopped answering while waiting for the link button, discovering it again", "host", host, logging.Err(perr))
+		}
+	}
+	if serr := cfg.SetPro(paired); serr != nil {
+		log.Error("persisting hue bridge pro pairing failed", logging.Err(serr))
+		return
+	}
+	client := bridgepro.New(paired)
+	clip.SetLightProvider(newProvider(client, controlled, live, stats, log))
+	log.Info("hue bridge pro paired (auto)", "", paired)
+	if lights, lerr := client.Lights(); lerr == nil {
+		log.Info("hue bridge pro lights available", "count", len(lights), "color_count", colorCapable(lights))
+	}
+	// Advance the wizard past step 1 (proPaired) promptly.
+	setup.recomputeNow()
+	// Start the setup reachability watcher: it keeps the Pro reachable (re-discover →
+	// reconnect, so a DHCP IP change after the step-5 power-cycle is followed) AND feeds
+	// setup.setReachable each tick so steps 3 and 5 advance. Faster cadence than the
+	// steady-state watcher so the power-cycle transitions feel responsive.
+	w := newProWatcher(cfg, iface, clip, controlled, live, stats, skipTLS, log)
+	w.interval = setupWatcherInterval
+	w.onReachable = setup.setReachable
+	go w.run(ctx)
+}
+
+// discoverProForPairing browses for a Hue Bridge Pro until one is found, reporting
+// each outcome to the wizard. ok is false when ctx ended first.
+func discoverProForPairing(ctx context.Context, discover func() ([]bridgepro.DiscoveredBridge, error), setup *setupStatus, log *slog.Logger) (host, discoveryID string, ok bool) {
 	for host == "" {
 		h, id, modelID, derr := selectProForPairing(discover, bridgepro.FetchModelID, log)
 		switch {
@@ -877,61 +942,10 @@ func autoPairPro(ctx context.Context, cfg *config.Config, iface *net.Interface, 
 		// mDNS is local and unthrottled, so we can retry briskly while the user powers on
 		// or connects the bridge.
 		if !run.Sleep(ctx, 10*time.Second) {
-			return
+			return "", "", false
 		}
 	}
-
-	var pro *config.BridgePro
-	// nilness calls this loop condition tautological because it only proves the
-	// skipTLS path, where pinProShell cannot fail. With skipTLS false it does
-	// the fingerprint fetch and returns a real error, which is exactly the case
-	// this retry loop exists for.
-	//nolint:govet // nilness: reachable error path when skipTLS is false
-	for pro == nil {
-		p, ferr := pinProShell(host, discoveryID, skipTLS, bridgepro.FetchLeafFingerprint)
-		if ferr == nil {
-			pro = p
-			if pro.CertSHA256 != "" {
-				log.Info("hue bridge pro certificate pinned", "cert_sha256", pro.CertSHA256)
-			}
-			break
-		}
-		log.Warn("hue bridge pro not paired yet, cannot reach it to pin its certificate, power the hue bridge pro on, retrying", "host", host, logging.Err(ferr))
-		if !run.Sleep(ctx, 15*time.Second) {
-			return
-		}
-	}
-
-	log.Info("waiting for the hue bridge pro link button, TAP it now", "host", host)
-	paired, perr := bridgepro.NewPairer("relume-tv#"+hostname()).
-		WaitForLinkButton(ctx, pro, time.Time{}, func(attempt int) {
-			if attempt%6 == 0 {
-				log.Info("still waiting for the hue bridge pro link button, TAP it", "host", host)
-			}
-		})
-	if perr != nil {
-		return // ctx cancelled during the wait
-	}
-	if serr := cfg.SetPro(paired); serr != nil {
-		log.Error("persisting hue bridge pro pairing failed", logging.Err(serr))
-		return
-	}
-	client := bridgepro.New(paired)
-	clip.SetLightProvider(newProvider(client, controlled, live, stats, log))
-	log.Info("hue bridge pro paired (auto)", "", paired)
-	if lights, lerr := client.Lights(); lerr == nil {
-		log.Info("hue bridge pro lights available", "count", len(lights), "color_count", colorCapable(lights))
-	}
-	// Advance the wizard past step 1 (proPaired) promptly.
-	setup.recomputeNow()
-	// Start the setup reachability watcher: it keeps the Pro reachable (re-discover →
-	// reconnect, so a DHCP IP change after the step-5 power-cycle is followed) AND feeds
-	// setup.setReachable each tick so steps 3 and 5 advance. Faster cadence than the
-	// steady-state watcher so the power-cycle transitions feel responsive.
-	w := newProWatcher(cfg, iface, clip, controlled, live, stats, skipTLS, log)
-	w.interval = setupWatcherInterval
-	w.onReachable = setup.setReachable
-	go w.run(ctx)
+	return host, discoveryID, true
 }
 
 // reconnectProConfig builds the Hue Bridge Pro config for a reconnect: it keeps the

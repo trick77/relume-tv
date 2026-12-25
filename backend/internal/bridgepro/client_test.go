@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/trick77/relume-tv/internal/config"
@@ -84,6 +85,92 @@ func TestSetLight_OK(t *testing.T) {
 	c := pinnedClient(t, srv, pinOf(t, srv))
 	if err := c.SetLight("light-1", map[string]any{"on": map[string]any{"on": true}}); err != nil {
 		t.Fatalf("expected nil error, got %v", err)
+	}
+}
+
+// A 207 cut off mid-body must not pass for a success: its errors[] is in the part
+// that never arrived.
+func TestSetLight_truncatedBodyIsAnError(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Announce more than is sent, then drop the connection.
+		w.Header().Set("Content-Length", "200")
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = w.Write([]byte(`{"errors":[{"descr`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer srv.Close()
+
+	c := pinnedClient(t, srv, pinOf(t, srv))
+	err := c.SetLight("light-1", map[string]any{"on": map[string]any{"on": true}})
+
+	if err == nil {
+		t.Fatal("a truncated 207 was taken for a successful write")
+	}
+	if !errors.Is(err, ErrUnreachable) {
+		t.Errorf("err = %v, want ErrUnreachable", err)
+	}
+}
+
+// A 503 keeps its own class even when its body is cut short.
+func TestSetLight_queueFullWinsOverATruncatedBody(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "200")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`queue`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer srv.Close()
+
+	c := pinnedClient(t, srv, pinOf(t, srv))
+	err := c.SetLight("light-1", map[string]any{"on": map[string]any{"on": true}})
+
+	if !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("err = %v, want ErrQueueFull", err)
+	}
+}
+
+// Pairing data without a fingerprint and without an explicit skip must not talk
+// to whoever answers: the chain check is off, so no pin would mean no check at all.
+func TestCertPinning_missingPinRefusesTheConnection(t *testing.T) {
+	var served atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		served.Store(true)
+		_, _ = w.Write([]byte(`{"errors":[],"data":[]}`))
+	}))
+	defer srv.Close()
+
+	c := pinnedClient(t, srv, "")
+	err := c.SetLight("light-1", map[string]any{"on": map[string]any{"on": true}})
+
+	if !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("err = %v, want the handshake refused (ErrUnreachable)", err)
+	}
+	if served.Load() {
+		t.Fatal("the request reached a server whose certificate was never checked")
+	}
+}
+
+// Clients are built per use and dropped; their idle connection must not outlive
+// them for as long as the Pro keeps it open.
+func TestHTTPClient_idleConnectionsTimeOut(t *testing.T) {
+	tr, ok := newHTTPClient("", true).Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("transport is not *http.Transport")
+	}
+	if tr.IdleConnTimeout <= 0 {
+		t.Fatal("IdleConnTimeout is unset: a dropped client's connection is never closed")
 	}
 }
 
