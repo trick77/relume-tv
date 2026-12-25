@@ -96,13 +96,15 @@ func (u *uiSource) MedianThreshold() int { return u.medianThreshold }
 // filter dropped (0 when the filter is off or nothing was suppressed).
 func (u *uiSource) SpikesSuppressed() int { return u.jitterStats.Spikes() }
 
-// SetupComplete is the steady-state dashboard gate: the config has been committed AND
-// a Pro is paired AND a TV is paired. Deliberately NOT the live activity signal — once
-// the setup is committed, an idle/off TV must keep showing the dashboard, never flip
-// back to the wizard (the commit, triggered by the first TV activity, is the one-shot
-// transition; this is the persisted steady state).
+// SetupComplete is the steady-state dashboard gate: the setup machine is done AND a
+// Pro is paired AND a TV is paired. Deliberately NOT the live activity signal — once
+// the setup is done, an idle/off TV must keep showing the dashboard, never flip back
+// to the wizard. The machine starts done on a committed install and latches done at
+// the first TV activity. Not the commit itself: when that write fails, the wizard
+// has no step left to show, and the dashboard's live log is where the failed save
+// (retried on every tick) is reported.
 func (u *uiSource) SetupComplete() bool {
-	return u.cfg.Committed() && u.cfg.GetPro() != nil && len(u.cfg.PairedDeviceTypes()) > 0
+	return u.setup.CurrentStep() == stepDone && u.cfg.GetPro() != nil && len(u.cfg.PairedDeviceTypes()) > 0
 }
 
 // CurrentStep is the active wizard step from the backend state machine.
