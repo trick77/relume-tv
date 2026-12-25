@@ -1,213 +1,176 @@
+@font-face { font-family: "Anthropic Sans"; src: url("SansWebVariable-TextRegular.woff2") format("woff2"); font-weight: 300 800; font-display: swap; }
+@font-face { font-family: "Anthropic Serif"; src: url("SerifWebVariable-TextRegular.woff2") format("woff2"); font-weight: 300 800; font-display: swap; }
+@font-face { font-family: "Anthropic Mono"; src: url("MonoVariableVariable-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+
 :root {
-  --bg: #0a0b0f;
-  --panel: #13151c;
-  --panel2: #181b24;
-  --line: #23262f;
-  --txt: #e8eaf0;
-  --dim: #8b90a0;
-  --faint: #5a5f6e;
-  --ok: #22c55e;
-  --warn: #f0b429;
-  --err: #ff5d6c;
-  --idle: #4a4f5e;
-  --accent: #7c8cff;
+  color-scheme: dark;
+  --font: "Anthropic Sans", system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-head: "Anthropic Serif", Georgia, "Times New Roman", Times, serif;
+  --font-mono: "Anthropic Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --room: #0b0b0d;
+  --surface: #151518;
+  --rule: #2a2a2f;
+  --text: #edece8;
+  --dim: #a9a8a3;
+  --faint: #86857f;
+  --fault: #f2b233;
+  --error: #ff6f61;
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
+[hidden] { display: none !important; }
 
 body {
-  background:
-    radial-gradient(900px 500px at 80% -10%, rgba(124, 140, 255, .10), transparent 60%),
-    radial-gradient(700px 400px at 0% 110%, rgba(34, 197, 94, .07), transparent 60%),
-    var(--bg);
-  color: var(--txt);
-  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--room);
+  color: var(--text);
+  font: 15px/1.5 var(--font);
+  font-variant-numeric: tabular-nums;
   min-height: 100vh;
-  padding: 24px 28px;
+  padding: 28px clamp(18px, 4vw, 48px) 48px;
   -webkit-font-smoothing: antialiased;
 }
 
-.loading { color: var(--dim); }
-.wrap { max-width: 1180px; margin: 0 auto; }
+#app { max-width: 1120px; margin: 0 auto; }
 
-/* top bar */
-.top { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; }
-.brand {
-  font-size: 30px; font-weight: 700; letter-spacing: .5px; margin-left: 10px;
-  background-image: linear-gradient(105deg, #ffb000, #ff4d8d, #d23bff, #6a4dff, #00b3ff);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-.brand span { color: inherit; }
-.brand a { text-decoration: none; color: inherit; }
-.ver { font-size: 11px; color: var(--faint); border: 1px solid var(--line); padding: 2px 7px; border-radius: 6px; position: relative; top: 2px; }
-.spacer { flex: 1; }
-.health {
-  display: flex; align-items: center; gap: 8px;
-  background: var(--panel); border: 1px solid var(--line);
-  padding: 7px 13px; border-radius: 20px; font-weight: 600; font-size: 13px;
-}
-.dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; background: var(--warn); }
-.dot.ok { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
-.pulse { animation: pulse 1.6s ease-in-out infinite; }
-@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+/* above the glow, which reaches up into the header */
+.top { position: relative; z-index: 1; display: flex; align-items: baseline; gap: 12px; margin-bottom: 30px; }
+.brand { font: 400 20px/1.5 var(--font-head); letter-spacing: -.005em; color: var(--text); text-decoration: none; }
+.ver { font-size: 13px; color: var(--dim); }
+.loading { color: var(--dim); font-size: 16px; }
 
-.lead { color: var(--dim); margin-bottom: 24px; font-size: 13px; }
+a:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--text); outline-offset: 3px; border-radius: 3px;
+}
 
-/* dashboard setup pipeline (horizontal) */
-.pipe {
-  display: flex; gap: 0; background: var(--panel); border: 1px solid var(--line);
-  border-radius: 14px; padding: 18px 20px; margin-bottom: 22px; position: relative; overflow: hidden;
+/* the stage: the lamps are the only light in the room */
+.stage { position: relative; margin-bottom: 40px; }
+.row { display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); gap: 14px; }
+.glow { position: absolute; inset: 0 0 auto 0; filter: blur(64px); opacity: .6; pointer-events: none; }
+.lamps { position: relative; }
+.light {
+  height: clamp(120px, 21vw, 250px); border-radius: 6px;
+  background-color: var(--c, transparent);
+  transition: background-color .9s linear;
 }
-/* second metrics row: pull it up snug under the first pipe (which has a 22px
-   bottom margin) so the two read as one stacked status block. */
-.pipe.row2 { margin-top: -10px; }
-.pipe .step { flex: 1; display: flex; flex-direction: column; gap: 5px; position: relative; padding: 0 16px; }
-.pipe .step:not(:last-child)::after {
-  content: ""; position: absolute; right: 0; top: 6px; bottom: 6px; width: 1px; background: var(--line);
+.lamps .light {
+  background-image: radial-gradient(120% 85% at 50% 0%, rgba(255, 255, 255, .26), transparent 62%);
 }
-.pipe .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: var(--faint); }
-.info {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 13px; height: 13px; border-radius: 50%; border: 1px solid var(--faint);
-  font-size: 9px; font-weight: 700; font-style: italic; line-height: 1;
-  color: var(--faint); cursor: help; text-transform: none; letter-spacing: 0;
+.lamps .off .light { background: var(--surface); border: 1px solid var(--rule); }
+.lamp .name {
+  margin-top: 10px; font-size: 14px; font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.info:hover, .info:focus { color: var(--txt); border-color: var(--dim); outline: none; }
+/* brighter than --dim: this line sits on the glow, and has to read on that of white lamps */
+.lamp .state { font-size: 13px; color: #dddcd7; }
+.lamp.off .name { color: #dddcd7; font-weight: 500; }
 
-/* JS-positioned tooltip, appended to <body> so the .pipe's overflow:hidden never
-   clips it. Shown on hover/focus/click of an .info[data-tip] icon. */
-#tip {
-  position: fixed; z-index: 50; max-width: 260px;
-  background: var(--panel2); border: 1px solid var(--line); border-radius: 8px;
-  padding: 9px 11px; font-size: 11px; line-height: 1.45; color: var(--dim);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
-  opacity: 0; transform: translateY(-3px); pointer-events: none;
-  transition: opacity .12s ease, transform .12s ease;
+/* one sentence says what is happening */
+.status { position: relative; margin-bottom: 44px; }
+.status h1, .setup .active h1 {
+  font: 400 clamp(22px, 2.5vw, 30px)/1.2 var(--font-head);
+  letter-spacing: -.012em; max-width: 30ch; text-wrap: balance;
 }
-#tip.show { opacity: 1; transform: translateY(0); }
-.pipe .val { font-size: 15px; font-weight: 600; }
-.pipe .val .ok { color: var(--ok); }
-.pipe .val .warn { color: var(--warn); }
-.pipe .val .idle { color: var(--idle); }
-.pipe .val .up { color: var(--faint); font-weight: 500; font-size: 12px; margin-left: 6px; }
-.pipe .sub { font-size: 12px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.status p { margin-top: 12px; color: var(--dim); max-width: 62ch; font-size: 16px; }
+.status .hint { margin-top: 8px; color: var(--faint); font-size: 15px; }
+.status .hint b { color: var(--dim); font-weight: 600; }
+.fault .status h1 { color: var(--fault); }
 
-/* dashboard grid */
-.grid { display: flex; flex-direction: column; gap: 20px; }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; }
-.card h3 {
-  font-size: 12px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--dim);
-  margin-bottom: 14px; display: flex; align-items: center; gap: 8px;
+/* signal path: TV, relume-tv, bridge, with the measured rate on each hop */
+.path {
+  display: flex; align-items: flex-start; gap: 18px;
+  padding: 22px 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule);
+  margin-bottom: 14px;
 }
-.card h3 .cnt { margin-left: auto; color: var(--faint); font-weight: 500; }
+.node { flex: 0 1 auto; min-width: 0; }
+.node .who { font-size: 16px; font-weight: 600; }
+.node .what { font-size: 14px; color: var(--dim); max-width: 30ch; overflow-wrap: anywhere; text-wrap: balance; }
+.hop { flex: 1 1 90px; min-width: 70px; padding-top: 1px; }
+.hop .rate { font-size: 14px; color: var(--text); text-align: center; white-space: nowrap; }
+.hop .wire { position: relative; height: 1px; background: var(--faint); margin-top: 8px; }
+.hop .wire::after {
+  content: ""; position: absolute; right: -1px; top: -4px;
+  border-left: 7px solid var(--faint); border-top: 4.5px solid transparent; border-bottom: 4.5px solid transparent;
+}
+.hop.quiet .rate { color: var(--faint); }
+.hop.quiet .wire { background: none; border-top: 1px dashed var(--rule); }
+.hop.quiet .wire::after { border-left-color: var(--rule); }
+.hop.bad .rate, .node .what.bad { color: var(--fault); }
+.hop.bad .wire { background: var(--fault); }
+.hop.bad .wire::after { border-left-color: var(--fault); }
 
-/* lights */
-.lights { display: grid; grid-template-columns: repeat(4, 1fr); gap: 13px; }
-.lamp {
-  background: var(--panel2); border: 1px solid var(--line); border-radius: 11px; padding: 13px;
-  display: flex; flex-direction: column; gap: 9px; position: relative; overflow: hidden;
-}
-.swatch { height: 54px; border-radius: 8px; background: #1c1f28; }
-.lamp .nm { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.lamp .st { font-size: 11px; color: var(--dim); }
-.lamp.driven { outline: 1px solid rgba(124, 140, 255, .35); }
-.lamp.driven .st { color: var(--accent); }
-.lamp .st .ok { color: var(--ok); }
-.lamp.off .nm, .lamp.off .st { opacity: .5; }
+/* live events */
+.log { border-bottom: 1px solid var(--rule); margin-bottom: 30px; }
+.log summary { cursor: pointer; padding: 12px 0; font-weight: 600; color: var(--dim); list-style-position: outside; margin-left: 18px; }
+.log summary:hover { color: var(--text); }
+.events { padding: 2px 0 14px; font: 13px/1.6 var(--font-mono); }
+.ev { display: grid; grid-template-columns: 72px 52px 1fr; gap: 0 10px; padding: 2px 0; color: var(--dim); }
+.ev .t, .ev .lvl, .ev .attrs { color: var(--faint); }
+.ev .lvl.warn { color: var(--fault); }
+.ev .lvl.error { color: var(--error); }
+.ev .m { min-width: 0; overflow-wrap: anywhere; }
 
-/* dashboard pending card */
-.pending { border: 1px solid rgba(240, 180, 41, .35); background: linear-gradient(180deg, rgba(240, 180, 41, .06), transparent); }
-.pending h3 { color: var(--warn); }
-.pendrow { display: flex; align-items: center; gap: 11px; padding: 9px 0; }
-.pendrow .info { flex: 1; }
-.pendrow .info b { font-size: 13px; }
-.pendrow .info div { font-size: 11px; color: var(--dim); }
+/* static facts, out of the way */
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px 28px; font-size: 14px; }
+.facts dt { color: var(--faint); }
+.facts dd { color: var(--dim); overflow-wrap: anywhere; }
 
-/* dashboard footnote / tip — a softly tinted frame with a bulb icon, still restrained.
-   No flex on .note: a flex container would split the text runs and the inline <b> into
-   separate items and break the paragraph into columns — hence padding + absolute SVG. */
-.note {
-  position: relative; margin: 16px 2px 0; padding: 12px 14px 12px 38px;
-  border: 1px solid var(--line); border-radius: 12px; background: rgba(240, 180, 41, .04);
-  font-size: 12.5px; line-height: 1.5; color: var(--dim);
+/* setup: one list, the step you are on is the big one */
+.setup-intro { color: var(--dim); font-size: 16px; margin-bottom: 30px; max-width: 62ch; }
+.setup-intro.blocked { color: var(--fault); }
+.setup { list-style: none; max-width: 780px; }
+.setup li { position: relative; display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 0 18px; padding-bottom: 16px; }
+.setup li:not(:last-child)::before {
+  content: ""; position: absolute; left: 13.5px; top: 35px; bottom: 5px; width: 1px; background: var(--rule);
 }
-.note b { color: var(--txt); font-weight: 650; }
-.note svg { position: absolute; left: 13px; top: 13px; color: var(--warn); }
+.setup .mark {
+  width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--rule);
+  display: grid; place-items: center; font-size: 13px; font-weight: 600; color: var(--faint);
+}
+.setup .t { font-size: 16px; font-weight: 600; line-height: 28px; color: var(--faint); }
+.setup .r { font-size: 14px; color: var(--faint); }
+.setup .done .mark { color: var(--dim); border-color: var(--faint); }
+.setup .done .t { color: var(--dim); }
+.setup .active { padding: 14px 0 38px; }
+.setup li.active::before { top: 49px; }
+.setup .active .mark { background: var(--text); border-color: var(--text); color: #000; margin-top: 3px; }
+.setup .active p { margin-top: 12px; color: var(--dim); font-size: 16px; max-width: 58ch; }
+.setup .active p b { color: var(--text); font-weight: 600; }
+.setup .wait { margin-top: 18px; display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 600; }
+.setup .wait::before {
+  content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--text);
+  animation: waiting 1.6s ease-in-out infinite;
+}
+@keyframes waiting { 50% { opacity: .25; } }
 
-/* live log */
-.log { margin-top: 20px; }
-.log-head { cursor: pointer; user-select: none; }
-.log-head:hover { color: var(--txt); }
-.log-head:focus-visible { outline: 1px solid var(--dim); outline-offset: 3px; border-radius: 3px; }
-/* chevron: down = expanded, right = collapsed */
-.log-head .chev {
-  margin-left: auto; width: 7px; height: 7px;
-  border-right: 2px solid currentColor; border-bottom: 2px solid currentColor;
-  transform: rotate(45deg); transition: transform .15s ease; opacity: .8;
-}
-.card.log.collapsed .chev { transform: rotate(-45deg); }
-.card.log.collapsed h3 { margin-bottom: 0; }
-.card.log.collapsed #log { display: none; }
-.logrow {
-  display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; padding: 5px 0;
-  border-bottom: 1px solid rgba(35, 38, 47, .5);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-.logrow:last-child { border: 0; }
-.logrow .ts { color: var(--faint); flex-shrink: 0; }
-.logrow .tag { flex-shrink: 0; width: 52px; color: var(--faint); }
-.logrow .tag.tag-warn { color: var(--warn); }
-.logrow .tag.tag-error { color: var(--err); }
-.logrow .msg { color: var(--dim); min-width: 0; }
-.logrow .attrs { color: var(--faint); min-width: 0; word-break: break-word; }
+/* Connection lost: everything but the sentence goes grey. The text is recoloured, not
+   made transparent, so the last known state stays readable. */
+.lost .stage { filter: grayscale(1); }
+.lost .light, .lost .glow { opacity: .35; }
+.lost .stage, .lost .path, .lost .log, .lost .facts, .lost .setup { --text: var(--faint); --dim: var(--faint); --fault: var(--faint); --error: var(--faint); }
+.lost .lamp .name, .lost .lamp .state { color: var(--dim); }
+.lost .path .rate, .lost .path .who, .lost .setup h1 { color: var(--text); }
+.lost .status h1, .lost .setup-intro, .lost .loading { color: var(--error); }
+.lost .setup .wait::before { animation: none; }
 
-/* setup assistant (vertical stepper). Each step number is vertically CENTERED in its
-   card. The connecting line between two circles is positioned by JS (layoutStepperLines)
-   from the actual circle geometry — from this circle's bottom to the next circle's top,
-   with a symmetric breathing gap so it never touches either circle. JS is used because
-   pure CSS cannot reach a centered circle in the next, variable-height card. */
-.steps { display: flex; flex-direction: column; gap: 14px; }
-.step { display: flex; gap: 16px; }
-.steps .step { align-items: stretch; }
-.steps .rail {
-  position: relative; width: 30px; flex-shrink: 0;
-  display: flex; align-items: center; justify-content: center;
+@media (max-width: 720px) {
+  .setup li { gap: 0 12px; }
+  .row { grid-template-columns: repeat(var(--cols-narrow), minmax(0, 1fr)); gap: 10px; }
+  .row.wide-last .lamp:last-child { grid-column: 1 / -1; }
+  .light { height: 104px; }
+  .path { flex-direction: column; gap: 10px; }
+  .hop { flex: none; display: flex; align-items: center; gap: 12px; padding: 0 0 0 6px; min-height: 34px; }
+  .hop .wire { order: -1; width: 1px; height: 34px; margin: 0; }
+  .hop .wire::after {
+    right: auto; left: -4px; top: auto; bottom: -1px;
+    border: 0; border-top: 7px solid var(--faint); border-left: 4.5px solid transparent; border-right: 4.5px solid transparent;
+  }
+  .hop.quiet .wire { border-top: 0; border-left: 1px dashed var(--rule); }
+  .hop.quiet .wire::after { border-left-color: transparent; border-top-color: var(--rule); }
+  .hop.bad .wire::after { border-left-color: transparent; border-top-color: var(--fault); }
+  .ev { grid-template-columns: 66px 46px 1fr; }
 }
-.num {
-  position: relative; z-index: 1;
-  width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
-  font-weight: 700; font-size: 13px; flex-shrink: 0; border: 1px solid var(--line); background: var(--panel2); color: var(--dim);
+
+@media (prefers-reduced-motion: reduce) {
+  .light { transition: none; }
+  .setup .wait::before { animation: none; }
 }
-/* top/height are set by layoutStepperLines(); the rest is static styling. */
-.steps .line {
-  position: absolute; left: 50%; transform: translateX(-50%);
-  width: 2px; background: var(--line);
-}
-.steps .step.done .num { background: rgba(34, 197, 94, .15); border-color: rgba(34, 197, 94, .5); color: var(--ok); }
-.steps .step.done .line { background: rgba(34, 197, 94, .4); }
-/* Crisp spread-ring halo instead of a blurred 0 0 16px glow: the blurred glow
-   stair-steps when the circle lands on a sub-pixel row (centered against a
-   fractional-height card), which reads as a jagged ring. A solid spread ring is
-   resolution-crisp at any offset. */
-.steps .step.active .num { background: rgba(124, 140, 255, .18); border-color: var(--accent); color: var(--accent); box-shadow: 0 0 0 4px rgba(124, 140, 255, .15); }
-.steps .card { flex: 1; }
-.steps .step.active .card { border-color: rgba(124, 140, 255, .4); }
-.steps .step.todo { opacity: .55; }
-.steps .card h3 { font-size: 16px; font-weight: 650; margin-bottom: 5px; text-transform: none; letter-spacing: 0; color: var(--txt); }
-.steps .card .d { font-size: 14px; line-height: 1.55; color: var(--dim); }
-/* Precondition banner: align with the step CARD column (rail 30 + step gap 16 = 46px),
-   so it is never wider than the step frames below, and leave a clear gap above step 1.
-   Its heading matches the step titles (16px, not the small uppercase card heading). */
-.setup-banner { margin: 0 0 14px 46px; }
-.setup-banner h3 { font-size: 16px; font-weight: 650; text-transform: none; letter-spacing: 0; margin-bottom: 5px; }
-.setup-banner .d { font-size: 14px; line-height: 1.55; color: var(--dim); }
-.pill { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px; padding: 3px 8px; border-radius: 6px; margin-left: auto; }
-.pill.ok { background: rgba(34, 197, 94, .15); color: var(--ok); }
-.pill.wait { background: rgba(240, 180, 41, .12); color: var(--warn); }
-.action {
-  margin-top: 13px; display: flex; align-items: center; gap: 12px; background: var(--panel2);
-  border: 1px solid var(--line); border-radius: 10px; padding: 13px 15px;
-}
-.action .big { font-size: 14px; font-weight: 600; }

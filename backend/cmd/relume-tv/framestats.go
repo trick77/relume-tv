@@ -104,7 +104,7 @@ const jitterStaleAfter = 12 * time.Second
 // stream (input) and on relume-tv's smoothed sent stream (sent). The gap between them
 // is the jitter the DTLS-path easing removed. Only the brightness axis is kept — it
 // is the visible flicker — and only the most recent 5s window, stamped so the metric
-// reads as "no value" (UI longdash) once the stream stops refreshing it.
+// reads as "no value" once the stream stops refreshing it.
 type jitterStats struct {
 	inputBri  atomic.Uint32
 	sentBri   atomic.Uint32
@@ -133,7 +133,7 @@ func (j *jitterStats) setSent(briJump uint32) {
 }
 
 // Reduction returns the latest input and sent brightness jumps and whether they are
-// fresh. ok is false (UI shows a longdash) when no sent-side window has landed within
+// fresh. ok is false (the UI then shows no figure) when no sent-side window has landed within
 // jitterStaleAfter — i.e. relume-tv is not streaming to the Pro over DTLS.
 func (j *jitterStats) Reduction() (inBri, sentBri int, ok bool) {
 	u := j.updatedAt.Load()

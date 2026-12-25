@@ -130,7 +130,7 @@ func TestBuildSnapshot_CarriesTheServerTime(t *testing.T) {
 	}
 }
 
-// forwardErrors must always serialize (no omitempty) so the Backpressure card can
+// forwardErrors must always serialize (no omitempty) so the UI can
 // distinguish "0 errors" from a missing field.
 func TestBuildSnapshot_BackpressureFieldsFlowThrough(t *testing.T) {
 	b, err := json.Marshal(BuildSnapshot(fakeSource{driven: []string{"1"}, fwdErrs: 3}))
@@ -197,8 +197,8 @@ type idleSource struct{ fakeSource }
 func (idleSource) ModeInfo() (string, bool, bool) { return "rest", false, false }
 func (idleSource) Active() bool                   { return false }
 
-// restFallbackSource: the TV activated a stream but DTLS to the Pro failed, so
-// relume-tv reverted to REST.
+// restFallbackSource: the TV activated a stream but never opened its DTLS connection
+// to relume-tv, so it went back to per-light REST writes.
 type restFallbackSource struct{ fakeSource }
 
 func (restFallbackSource) ModeInfo() (string, bool, bool) { return "entertainment", false, true }

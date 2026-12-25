@@ -103,7 +103,7 @@ type Server struct {
 	// OnRESTControl, if set, fires once per inbound REST control call from the TV
 	// (a light-state PUT or a group-action PUT). Counts genuine REST calls only —
 	// DTLS frames take the separate OnActivity path, never these HTTP handlers. Wired
-	// by main to the restRecvStats rolling counter for the UI's "Received" card.
+	// by main to the restRecvStats rolling counter for the UI's inbound rate.
 	OnRESTControl func()
 
 	// OnDescriptorFetch, if set, is called whenever the TV (identified by isTVRequest)
