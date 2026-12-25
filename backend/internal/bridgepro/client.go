@@ -113,9 +113,15 @@ func newHTTPClient(certSHA256 string, skipVerify bool) *http.Client {
 		// only disables the standard chain; VerifyPeerCertificate handles the pinning.
 		InsecureSkipVerify: true, //nolint:gosec // see VerifyPeerCertificate
 	}
-	if !skipVerify && certSHA256 != "" {
+	if !skipVerify {
 		want := certSHA256
 		pin := func(rawCerts [][]byte) error {
+			// No pin and no explicit skip (a state file without certSha256): refuse.
+			// Leaving the callbacks out would accept any certificate, since the
+			// standard chain check is off, and hand the app key to whoever answers.
+			if want == "" {
+				return fmt.Errorf("no certificate fingerprint pinned for the bridge")
+			}
 			if len(rawCerts) == 0 {
 				return fmt.Errorf("no certificate from the bridge")
 			}
@@ -144,9 +150,30 @@ func newHTTPClient(certSHA256 string, skipVerify bool) *http.Client {
 		}
 	}
 	return &http.Client{
-		Timeout:   10 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: tlsCfg},
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: tlsCfg,
+			// A client is built per health check, pair attempt and turn-off and then
+			// dropped, its transport never closed: without a timeout each one parks
+			// its keep-alive connection until the Pro closes it.
+			IdleConnTimeout: idleConnTimeout,
+		},
 	}
+}
+
+// idleConnTimeout frees the connection of a dropped client. Long enough to keep
+// the one of a client in steady use (light writes, 5 s list refresh) open.
+const idleConnTimeout = 30 * time.Second
+
+// bodyCut reports a response body that was cut short (the client timeout or a reset
+// mid-read) as an error: decoded as it is, a truncated 200/207 loses its errors[]
+// and a failed write passes for a successful one. Checked after the status, whose
+// own error does not depend on the body being whole.
+func bodyCut(method, path string, readErr error) error {
+	if readErr == nil {
+		return nil
+	}
+	return fmt.Errorf("%s %s: read response: %w", method, path, errors.Join(readErr, ErrUnreachable))
 }
 
 // FetchLeafFingerprint connects (without verification) and returns the SHA-256 hex
@@ -168,6 +195,12 @@ func FetchLeafFingerprint(host string) (string, error) {
 	sum := sha256.Sum256(certs[0].Raw)
 	return hex.EncodeToString(sum[:]), nil
 }
+
+// ErrLinkButton is the bridge's answer to a pairing request while its link button
+// has not been pressed (CLIP error 101): the one pairing failure that waiting cures.
+var ErrLinkButton = errors.New("link button not pressed")
+
+const linkButtonErrorType = 101
 
 // PairResult are the secrets obtained during pairing.
 type PairResult struct {
@@ -195,6 +228,7 @@ func Pair(httpClient *http.Client, host, deviceType string) (*PairResult, error)
 			ClientKey string `json:"clientkey"`
 		} `json:"success"`
 		Error *struct {
+			Type        int    `json:"type"`
 			Description string `json:"description"`
 		} `json:"error"`
 	}
@@ -205,6 +239,9 @@ func Pair(httpClient *http.Client, host, deviceType string) (*PairResult, error)
 		return nil, fmt.Errorf("empty pairing response")
 	}
 	if out[0].Error != nil {
+		if out[0].Error.Type == linkButtonErrorType {
+			return nil, fmt.Errorf("bridge: %w", ErrLinkButton)
+		}
 		return nil, fmt.Errorf("bridge: %s", out[0].Error.Description)
 	}
 	if out[0].Success == nil {
@@ -246,12 +283,15 @@ func (c *Client) post(path string, payload any) (string, error) {
 		return "", fmt.Errorf("POST %s: %w", path, errors.Join(err, ErrUnreachable))
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, rerr := io.ReadAll(resp.Body)
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		return "", fmt.Errorf("POST %s: status %d: %s: %w", path, resp.StatusCode, string(raw), ErrQueueFull)
 	}
 	if resp.StatusCode >= 400 {
 		return "", fmt.Errorf("POST %s: status %d: %s", path, resp.StatusCode, string(raw))
+	}
+	if err := bodyCut(http.MethodPost, path, rerr); err != nil {
+		return "", err
 	}
 	// Best-effort domain-error check (consistent with put/del).
 	if derr := decodeCLIPErrors(raw); derr != nil {
@@ -286,13 +326,16 @@ func (c *Client) put(path string, payload any) error {
 		return fmt.Errorf("PUT %s: %w", path, errors.Join(err, ErrUnreachable))
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, rerr := io.ReadAll(resp.Body)
 
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		return fmt.Errorf("PUT %s: status %d: %s: %w", path, resp.StatusCode, string(raw), ErrQueueFull)
 	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("PUT %s: status %d: %s", path, resp.StatusCode, string(raw))
+	}
+	if err := bodyCut(http.MethodPut, path, rerr); err != nil {
+		return err
 	}
 	if derr := decodeCLIPErrors(raw); derr != nil {
 		return fmt.Errorf("PUT %s: %w", path, derr)
@@ -311,12 +354,15 @@ func (c *Client) del(path string) error {
 		return fmt.Errorf("DELETE %s: %w", path, errors.Join(err, ErrUnreachable))
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, rerr := io.ReadAll(resp.Body)
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		return fmt.Errorf("DELETE %s: status %d: %s: %w", path, resp.StatusCode, string(raw), ErrQueueFull)
 	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("DELETE %s: status %d: %s", path, resp.StatusCode, string(raw))
+	}
+	if err := bodyCut(http.MethodDelete, path, rerr); err != nil {
+		return err
 	}
 	if derr := decodeCLIPErrors(raw); derr != nil {
 		return fmt.Errorf("DELETE %s: %w", path, derr)

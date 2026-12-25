@@ -2,6 +2,7 @@ package bridgepro
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -76,6 +77,10 @@ func TestPair_linkButtonNotPressed(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "link button not pressed") {
 		t.Errorf("error should carry the bridge description, got %v", err)
+	}
+	// And it is told apart from every other failure: only this one means "wait".
+	if !errors.Is(err, ErrLinkButton) {
+		t.Errorf("error 101 is not ErrLinkButton: %v", err)
 	}
 	if res != nil {
 		t.Errorf("no result expected on failure, got %+v", res)
