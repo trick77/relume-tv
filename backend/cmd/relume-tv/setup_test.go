@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/trick77/relume-tv/internal/config"
@@ -135,6 +137,75 @@ func TestSetup_FullHappyPath(t *testing.T) {
 	if *commits != 1 {
 		t.Fatalf("commit fired again: count = %d", *commits)
 	}
+}
+
+// A commit that fails at completion is tried again on the next signal, until the
+// config is on disk.
+func TestSetup_FailedCommitIsRetried(t *testing.T) {
+	cfg, err := config.Load(filepath.Join(t.TempDir(), "relume-tv.json"))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	fail := true
+	commits := 0
+	var logged strings.Builder
+	st := newSetupStatus(cfg, func() bool { return true },
+		func() error {
+			commits++
+			if fail {
+				return errors.New("disk full")
+			}
+			return cfg.Commit()
+		},
+		slog.New(slog.NewTextHandler(&logged, nil)))
+	pairTV(t, cfg)
+	pairPro(t, cfg)
+	st.setReachable(true) // TV already paired, Pro up, lights driven: straight to done
+
+	if got := st.CurrentStep(); got != stepDone {
+		t.Fatalf("step = %d, want stepDone", got)
+	}
+	if commits != 1 || cfg.Committed() {
+		t.Fatalf("commits = %d, committed = %v; want one failed attempt", commits, cfg.Committed())
+	}
+	// The wizard has no step left: the UI shows the dashboard, whose live log
+	// carries the failed save.
+	if ui := (&uiSource{cfg: cfg, setup: st}); !ui.SetupComplete() {
+		t.Fatal("SetupComplete is false after the last step: the UI would show a wizard with nothing to do")
+	}
+	st.setReachable(true) // a tick that fails the same way
+	if commits != 2 {
+		t.Fatalf("commits = %d, want a retry on the tick", commits)
+	}
+	if n := strings.Count(logged.String(), "disk full"); n != 1 {
+		t.Fatalf("the same failure logged %d times, want once", n)
+	}
+
+	fail = false
+	st.setReachable(true) // the next watcher tick
+	if commits != 3 || !cfg.Committed() {
+		t.Fatalf("commits = %d, committed = %v; want the retry to persist", commits, cfg.Committed())
+	}
+	st.setReachable(true)
+	if commits != 3 {
+		t.Fatalf("committed again after success: %d", commits)
+	}
+}
+
+// setOnChange runs while autoPairPro already reports through notifyChange.
+func TestSetup_OnChangeIsSafeAgainstConcurrentNotify(t *testing.T) {
+	st, _, _, _ := newTestSetup(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			st.setPrecond(false, "", false, "no bridge")
+		}
+	}()
+	for range 100 {
+		st.setOnChange(func() {})
+	}
+	<-done
 }
 
 func TestSetup_TVPairingSkipsMissedRebootSignal(t *testing.T) {

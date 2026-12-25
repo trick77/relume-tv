@@ -80,6 +80,9 @@ type setupStatus struct {
 	powerCycleSkipped bool
 
 	committed bool // the one-shot Commit has run
+	// commitErr is the last failed commit's error text, so a retry that fails the
+	// same way does not log again.
+	commitErr string
 
 	cfg      *config.Config
 	active   func() bool  // the TV is driving the lights right now (step 6 signal)
@@ -109,7 +112,12 @@ func newSetupStatus(cfg *config.Config, active func() bool, commit func() error,
 
 // setOnChange registers the SSE push callback. Separate from the constructor because
 // the hub/source wiring is only available later in serve startup (and absent headless).
-func (s *setupStatus) setOnChange(f func()) { s.onChange = f }
+// Under mu: autoPairPro is already running by then and reads the field.
+func (s *setupStatus) setOnChange(f func()) {
+	s.mu.Lock()
+	s.onChange = f
+	s.mu.Unlock()
+}
 
 // CurrentStep returns the active wizard step (1..6, or stepDone) for the snapshot.
 func (s *setupStatus) CurrentStep() int {
@@ -198,6 +206,11 @@ func (s *setupStatus) recomputeNow() {
 // Each step leaves only on its own signal; the loop lets several queued signals advance
 // in one pass without ever skipping a step's gate.
 func (s *setupStatus) recompute() {
+	// A commit that failed at completion is retried on every later signal (the
+	// watcher tick at the latest), until the config is on disk.
+	if s.step == stepDone {
+		s.doCommit()
+	}
 	for s.step < stepDone {
 		proPaired := s.cfg.GetPro() != nil
 		tvPaired := len(s.cfg.PairedDeviceTypes()) > 0
@@ -252,27 +265,37 @@ func (s *setupStatus) recompute() {
 	}
 }
 
-// doCommit persists the config exactly once at setup completion. Caller holds mu; the
-// lock order is setupStatus.mu -> cfg.mu (consistent with recompute's cfg reads), and
-// no path holds cfg.mu before entering setupStatus, so this cannot deadlock.
+// doCommit persists the config at setup completion: once, unless the write fails,
+// in which case committed stays false and recompute calls it again. Caller holds mu;
+// the lock order is setupStatus.mu -> cfg.mu (consistent with recompute's cfg reads),
+// and no path holds cfg.mu before entering setupStatus, so this cannot deadlock.
 func (s *setupStatus) doCommit() {
 	if s.committed {
 		return
 	}
-	s.committed = true
 	if s.commit == nil {
+		s.committed = true
 		return
 	}
 	if err := s.commit(); err != nil {
-		s.log.Error("persisting config at setup completion failed", logging.Err(err))
+		// Retried on every watcher tick: one line per distinct error, not per tick.
+		if msg := err.Error(); msg != s.commitErr {
+			s.commitErr = msg
+			s.log.Error("persisting config at setup completion failed, pairing is lost on restart until it succeeds, retrying", logging.Err(err))
+		}
 		return
 	}
+	s.committed = true
+	s.commitErr = ""
 	s.log.Info("config saved")
 }
 
 // notifyChange pushes a fresh SSE snapshot if a sink is wired (no-op headless).
 func (s *setupStatus) notifyChange() {
-	if s.onChange != nil {
-		s.onChange()
+	s.mu.Lock()
+	f := s.onChange
+	s.mu.Unlock()
+	if f != nil {
+		f()
 	}
 }
