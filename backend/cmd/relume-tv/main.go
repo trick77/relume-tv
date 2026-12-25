@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"time"
 	_ "time/tzdata" // the distroless image ships no zoneinfo; TZ from .env must load anyway
 
@@ -457,6 +458,8 @@ func runServe(opts serveOptions) error {
 	// Web UI (on by default; -ui-port to move it, -headless to disable). Read-only: it
 	// reads live state via the uiSource adapter. A bind/serve failure is logged but
 	// never takes down the headless service.
+	// Set once the streamer exists: the UI already serves by then, hence atomic.
+	var uiStreamer atomic.Pointer[entertainment.ProStreamer]
 	if uiPort != 0 {
 		bridgeID := cfg.Identity.BridgeID()
 		src := &uiSource{
@@ -469,6 +472,7 @@ func runServe(opts serveOptions) error {
 			proStats:      proStats,
 			jitterStats:   jitterStats,
 			setup:         setup,
+			streamer:      &uiStreamer,
 			// The name the TV shows for this bridge — matches the TV-facing /config
 			// name and UPnP friendlyName ("relume-tv-XXXXXX", a single token; the TV
 			// truncates at the first space). NOTE: the mDNS instance the TV discovers
@@ -589,6 +593,7 @@ func runServe(opts serveOptions) error {
 			}
 		})
 		entStreamer = streamer
+		uiStreamer.Store(streamer)
 		// The TV opening its DTLS stream cancels the activation-fallback watchdog
 		// (clip) and establishes the Pro stream (streamer). When no Pro is paired yet the
 		// streamer stays on the REST fallback (clip.ForwardLight) until pairing completes.

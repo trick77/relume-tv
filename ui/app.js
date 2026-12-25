@@ -45,10 +45,10 @@ function healthDotClass(h) {
   return "dot pulse";
 }
 
-// currentMode is the path relume-tv is forwarding on RIGHT NOW, not the configured
-// startup mode. The TV only drives over entertainment/DTLS while its stream is
-// actually up; in every other case (rest mode, fallback, or entertainment
-// configured but the TV not streaming) the live path is REST.
+// currentMode is how the TV drives relume-tv RIGHT NOW, not the configured startup
+// mode: entertainment/DTLS only while its stream is actually up, REST in every other
+// case (rest mode, fallback, or entertainment configured but the TV not streaming).
+// The onward path to the Hue Bridge Pro can differ, see proPathSub.
 function currentMode(s) {
   return s.dtlsStreamUp ? "entertainment" : "rest";
 }
@@ -56,8 +56,9 @@ function currentMode(s) {
 // proPathSub describes the live forward path to the Hue Bridge Pro, shown under the
 // Mode card. Every active path reads uniformly as "<protocol> → Hue Bridge Pro" (DTLS
 // while streaming, REST otherwise — including the fallback, whose "(fallback)" tag
-// already sits on the Mode value). Idle/unpaired states have no active path, so they
-// explain why.
+// already sits on the Mode value, and a TV stream relume-tv can only pass on over
+// REST). The backend folds its real forward path into health. Idle/unpaired states
+// have no active path, so they explain why.
 function proPathSub(s) {
   switch (s.health) {
     case "streaming-pro":          return "DTLS → Hue Bridge Pro";
@@ -139,7 +140,7 @@ function backpressureSub(s) {
   return "Avoided extra writes";
 }
 
-// modeLabel renders the live forward path for display: "Entertainment" as a word,
+// modeLabel renders currentMode for display: "Entertainment" as a word,
 // but "REST" as the acronym it is — never the title-cased "Rest".
 function modeLabel(s) {
   return currentMode(s) === "entertainment" ? "Entertainment" : "REST";

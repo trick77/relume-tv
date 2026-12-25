@@ -1,10 +1,12 @@
 package main
 
 import (
+	"sync/atomic"
 	"time"
 
 	"github.com/trick77/relume-tv/internal/clipv1"
 	"github.com/trick77/relume-tv/internal/config"
+	"github.com/trick77/relume-tv/internal/entertainment"
 	"github.com/trick77/relume-tv/internal/webui"
 )
 
@@ -20,6 +22,7 @@ type uiSource struct {
 	proStats        *proStats
 	jitterStats     *jitterStats
 	setup           *setupStatus
+	streamer        *atomic.Pointer[entertainment.ProStreamer] // empty in REST mode and early in startup
 	advName         string
 	version         string
 	started         time.Time
@@ -39,8 +42,19 @@ func (u *uiSource) ProInfo() (bool, string, string, string, bool) {
 	return true, p.Name, p.Host, p.BridgeID, p.CertSHA256 != ""
 }
 
-func (u *uiSource) TVClients() []string              { return u.cfg.PairedDeviceTypes() }
-func (u *uiSource) ModeInfo() (string, bool, bool)   { return u.clip.UIStatus() }
+func (u *uiSource) TVClients() []string            { return u.cfg.PairedDeviceTypes() }
+func (u *uiSource) ModeInfo() (string, bool, bool) { return u.clip.UIStatus() }
+
+// ForwardPath is how relume-tv reaches the Pro right now, "dtls" or "rest". Not
+// ModeInfo's dtlsUp, which is the TV's stream to relume-tv: with that one up the Pro
+// can still be on REST (no clientkey, DTLS refused).
+func (u *uiSource) ForwardPath() string {
+	if s := u.streamer.Load(); s != nil {
+		return s.Path()
+	}
+	return "rest"
+}
+
 func (u *uiSource) BridgeName() string               { return u.advName }
 func (u *uiSource) LastActivity() time.Time          { return u.clip.LastActivity() }
 func (u *uiSource) LightsV1() (map[string]any, bool) { return u.clip.LightsV1Snapshot() }

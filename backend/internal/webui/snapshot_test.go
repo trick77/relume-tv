@@ -21,6 +21,7 @@ func (f fakeSource) ProInfo() (bool, string, string, string, bool) {
 }
 func (f fakeSource) TVClients() []string            { return []string{"Ambilight#65OLED806"} }
 func (f fakeSource) ModeInfo() (string, bool, bool) { return "entertainment", true, false }
+func (f fakeSource) ForwardPath() string            { return "dtls" }
 func (f fakeSource) BridgeName() string             { return "Philips Hue - 2C4D54" }
 func (f fakeSource) LastActivity() time.Time        { return time.Time{} }
 
@@ -127,6 +128,7 @@ func (emptySource) ProInfo() (bool, string, string, string, bool) {
 }
 func (emptySource) TVClients() []string              { return nil }
 func (emptySource) ModeInfo() (string, bool, bool)   { return "rest", false, false }
+func (emptySource) ForwardPath() string              { return "rest" }
 func (emptySource) BridgeName() string               { return "Philips Hue - ABCDEF" }
 func (emptySource) LastActivity() time.Time          { return time.Time{} }
 func (emptySource) LightsV1() (map[string]any, bool) { return nil, false }
@@ -177,6 +179,11 @@ type restFallbackSource struct{ fakeSource }
 
 func (restFallbackSource) ModeInfo() (string, bool, bool) { return "entertainment", false, true }
 
+// restForwardSource: the TV streams DTLS to relume-tv, which reaches the Pro over REST.
+type restForwardSource struct{ fakeSource }
+
+func (restForwardSource) ForwardPath() string { return "rest" }
+
 func TestBuildSnapshot_Health(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -187,6 +194,8 @@ func TestBuildSnapshot_Health(t *testing.T) {
 		{"idle when the TV is not driving", idleSource{}, "idle", false},
 		// A degraded fallback must read distinctly from a plain REST-follow so the UI can flag it.
 		{"failed DTLS degrades to fallback", restFallbackSource{}, "entertainment-fallback", true},
+		{"streaming only when the Pro side is DTLS too", fakeSource{}, "streaming-pro", false},
+		{"TV on DTLS but the Pro on REST is not streaming", restForwardSource{}, "entertainment-fallback", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := BuildSnapshot(tc.src)
