@@ -958,7 +958,7 @@ func discoverProForPairing(ctx context.Context, discover func() ([]bridgepro.Dis
 		default:
 			// (a) discovery worked but found no bridge → the Hue Bridge Pro is off/absent.
 			log.Warn("hue bridge pro not paired yet, no bridge found via mDNS, turn the hue bridge pro on, retrying")
-			setup.setPrecond(true, "", false, "No Hue Bridge Pro found yet — please turn it on and connect it to the same network.")
+			setup.setPrecond(true, "", false, "No Hue Bridge Pro found yet. Turn it on and connect it to the same network as this host.")
 		}
 		if host != "" {
 			break
