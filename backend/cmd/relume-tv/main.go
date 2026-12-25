@@ -567,6 +567,13 @@ func runServe(opts serveOptions) error {
 			jitterStats.setSent(briJump)
 			jitterStats.setSpikes(spikes)
 		}
+		// The DTLS path makes no REST writes, so the provider's OnControlled never fires
+		// for these lights: report them here, or the idle/shutdown turn-off knows none.
+		streamer.OnDriven = func(lightUUIDs []string) {
+			for _, uuid := range lightUUIDs {
+				controlled.Seen(uuid)
+			}
+		}
 		// Honor the TV's group membership: when the TV declares which lights belong to
 		// its Ambilight zone (POST/PUT /groups), restrict the Pro config to that
 		// subset so lights in other rooms are never driven. Also filters the REST fallback.
@@ -613,7 +620,15 @@ func runServe(opts serveOptions) error {
 			}
 			return sc.idleOff
 		}
-		go monitorIdle(ctx, clip, cfg, controlled, timeout, log)
+		streaming := func() bool { return entStreamer != nil && entStreamer.AreaActive() }
+		go monitorIdle(ctx, clip.LastActivity, timeout, streaming, func(idleFor time.Duration) {
+			// GetPro reads the pairing under its mutex — autoPairPro/watchPro may
+			// re-pair concurrently. nil while no Pro is paired: nothing to turn off.
+			if pro := cfg.GetPro(); pro != nil {
+				log.Info("ambilight idle, turning the ambilight lights off", "idle_for", idleFor.Round(time.Second))
+				bridge.TurnOffControlled(bridgepro.New(pro), log, "idle-off", inZoneUUIDs(clip, controlled.Current()))
+			}
+		})
 	}
 
 	go func() {
@@ -775,14 +790,18 @@ func newProvider(client *bridgepro.Client, controlled *bridge.ControlledSet, liv
 }
 
 // monitorIdle watches the TV's Ambilight write activity and, once it has gone
-// silent for idleTimeout after having been active, turns the Hue Bridge Pro lights
-// off (bridge.TurnOffControlled). The TV sends no explicit off signal — it just
-// stops writing — so this inactivity timeout stands in for it. It fires once per
-// active→idle transition and re-arms when the TV resumes writing. The turn-off is a
-// no-op while no Pro is paired or the Pro is unreachable. timeout is consulted on
-// every tick because the applicable value depends on the current control path
-// (entertainment vs latched REST fallback); 0 means disabled on that path.
-func monitorIdle(ctx context.Context, clip *clipv1.Server, cfg *config.Config, controlled *bridge.ControlledSet, timeout func() time.Duration, log *slog.Logger) {
+// silent for idleTimeout after having been active, calls turnOff with how long it has
+// been idle. The TV sends no explicit off signal — it just stops writing — so this
+// inactivity timeout stands in for it. It fires once per active→idle transition and
+// re-arms when the TV resumes writing. timeout is consulted on every tick because the
+// applicable value depends on the current control path (entertainment vs latched REST
+// fallback); 0 means disabled on that path.
+//
+// While streaming reports relume-tv's own stream to the Pro, the turn-off waits: the
+// stream repeats the last frame at 50 Hz and would light the lamps again. A TV that
+// vanished without closing its session holds it until the receiver's idle timeout, so
+// there the lights go off after that instead of after the shorter idle-off timeout.
+func monitorIdle(ctx context.Context, lastActivity func() time.Time, timeout func() time.Duration, streaming func() bool, turnOff func(idleFor time.Duration)) {
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
 
@@ -793,23 +812,18 @@ func monitorIdle(ctx context.Context, clip *clipv1.Server, cfg *config.Config, c
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
-			act := clip.LastActivity()
+			act := lastActivity()
 			if act.After(lastSeen) {
 				// New activity since the last observation → re-arm.
 				lastSeen, fired = act, false
 				continue
 			}
 			idleTimeout := timeout()
-			if idleTimeout <= 0 || !idleShouldFire(now, lastSeen, fired, idleTimeout) {
+			if idleTimeout <= 0 || !idleShouldFire(now, lastSeen, fired, idleTimeout) || streaming() {
 				continue
 			}
 			fired = true
-			// GetPro reads the pairing under its mutex — autoPairPro/watchPro may
-			// re-pair concurrently. nil while no Pro is paired: nothing to turn off.
-			if pro := cfg.GetPro(); pro != nil {
-				log.Info("ambilight idle, turning the ambilight lights off", "idle_for", now.Sub(lastSeen).Round(time.Second))
-				bridge.TurnOffControlled(bridgepro.New(pro), log, "idle-off", inZoneUUIDs(clip, controlled.Current()))
-			}
+			turnOff(now.Sub(lastSeen))
 		}
 	}
 }

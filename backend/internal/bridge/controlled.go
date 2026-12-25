@@ -35,7 +35,8 @@ func NewControlledSet(window time.Duration) *ControlledSet {
 }
 
 // Seen records that the TV drove the given light UUID just now, refreshing its
-// membership in the window. Called on every per-light forward.
+// membership in the window. Called on every per-light REST forward, and every few
+// seconds for the lights of a DTLS stream.
 func (s *ControlledSet) Seen(uuid string) {
 	if uuid == "" {
 		return

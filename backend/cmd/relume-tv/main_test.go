@@ -12,8 +12,11 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/trick77/relume-tv/internal/bridgepro"
@@ -74,6 +77,45 @@ func TestIdleShouldFire(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A TV that vanishes without closing its session leaves relume-tv's stream to the Pro
+// running past the idle-off timeout. The turn-off waits for it to end, then fires once.
+func TestMonitorIdle_waitsForTheProStreamToEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var streaming atomic.Bool
+		streaming.Store(true)
+		var mu sync.Mutex
+		var fired []time.Duration
+		ctx, cancel := context.WithCancel(t.Context())
+		go monitorIdle(ctx,
+			func() time.Time { return start.Add(time.Second) },
+			func() time.Duration { return 5 * time.Second },
+			streaming.Load,
+			func(idleFor time.Duration) {
+				mu.Lock()
+				fired = append(fired, idleFor)
+				mu.Unlock()
+			})
+
+		time.Sleep(11 * time.Second) // past the timeout, the stream still up
+		synctest.Wait()
+		mu.Lock()
+		early := len(fired)
+		mu.Unlock()
+		if early != 0 {
+			t.Errorf("turned off %d times while the stream was up", early)
+		}
+
+		streaming.Store(false)
+		time.Sleep(20 * time.Second)
+		cancel()
+		synctest.Wait()
+		if len(fired) != 1 || fired[0] != 11*time.Second {
+			t.Fatalf("turn-offs after the stream ended = %v, want one, on the tick at 12 s", fired)
+		}
+	})
 }
 
 // testWatcher builds a proWatcher backed by a real (temp-path) config holding the
