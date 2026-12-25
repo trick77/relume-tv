@@ -22,11 +22,18 @@ func (s *Server) UIStatus() (mode string, dtlsUp, fallback bool) {
 }
 
 // LightsV1Snapshot returns the v1 light map for the web UI, or ok=false when no
-// provider/Pro is wired yet or the read fails (read-only).
+// provider/Pro is wired yet or the read fails (read-only). It must not wait on the
+// Pro: the UI snapshot is also built on the TV's descriptor and pairing requests.
+// The concrete provider offers a non-blocking read; one without it is read directly.
 func (s *Server) LightsV1Snapshot() (map[string]any, bool) {
 	p := s.lightProvider()
 	if p == nil {
 		return nil, false
+	}
+	if nw, ok := p.(interface {
+		LightsV1NoWait() (map[string]any, bool)
+	}); ok {
+		return nw.LightsV1NoWait()
 	}
 	m, err := p.LightsV1()
 	if err != nil {

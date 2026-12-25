@@ -389,6 +389,41 @@ func TestProviderFailures_areLoggedWithTheError(t *testing.T) {
 	}
 }
 
+// The web UI's read must return while the very first Pro fetch hangs (the Pro is
+// off), start that fetch once, and serve the list as soon as it arrived.
+func TestLightsV1NoWait_neverWaitsOnTheFirstFetch(t *testing.T) {
+	gate := make(chan struct{})
+	c := &lightsClient{lights: []bridgepro.Light{colorLight("uuid-1")}, gate: gate}
+	p := newTestProvider(c)
+
+	done := make(chan struct{})
+	var ok bool
+	go func() { defer close(done); _, ok = p.LightsV1NoWait() }()
+	waittest.Done(t, "LightsV1NoWait returns while the first Pro fetch hangs", done)
+	if ok {
+		t.Fatal("a list reported before any fetch finished")
+	}
+	waittest.For(t, "background fetch started", func() bool { return c.n() >= 1 })
+
+	// A second read while the fetch is in flight starts no second Pro request.
+	if _, ok := p.LightsV1NoWait(); ok {
+		t.Fatal("a list reported while the first fetch hangs")
+	}
+	if got := c.n(); got != 1 {
+		t.Fatalf("Pro Lights() calls = %d; want 1", got)
+	}
+
+	close(gate)
+	waittest.For(t, "list served after the fetch", func() bool {
+		lights, ok := p.CachedLightsV1()
+		_, has := lights["1"]
+		return ok && has
+	})
+	if lights, ok := p.LightsV1NoWait(); !ok || lights["1"] == nil {
+		t.Fatalf("LightsV1NoWait = %v, %v; want light 1", lights, ok)
+	}
+}
+
 func TestLightsV1_staleCacheIsServedWithoutWaitingOnTheRefresh(t *testing.T) {
 	// Given: a fetched list, an expired TTL, and a Pro that now hangs
 	c := &lightsClient{lights: []bridgepro.Light{colorLight("uuid-1")}}

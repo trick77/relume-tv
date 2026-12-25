@@ -165,6 +165,22 @@ func (p *LightProvider) LightsV1() (map[string]any, error) {
 	return nil, p.lastErr
 }
 
+// LightsV1NoWait returns the last fetched list and never waits on the Pro: with no
+// list yet, or one past the TTL, it starts the fetch in the background (one at a
+// time) and returns what there is (ok=false before the first successful fetch). For
+// the web UI, whose snapshot is also built on the TV-facing handlers: the blocking
+// first fetch of LightsV1 would hold the TV's request for the client timeout while
+// the Pro is off.
+func (p *LightProvider) LightsV1NoWait() (map[string]any, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.refresh == nil && (p.cached == nil || time.Since(p.fetchedAt) >= lightCacheTTL) {
+		p.refresh = make(chan struct{})
+		go p.fetch()
+	}
+	return p.cached, p.cached != nil
+}
+
 // CachedLightsV1 returns the last fetched list without touching the Pro (ok=false
 // before the first successful fetch). For responses that must never wait on the
 // Pro round-trip, like the TV's group reads.
