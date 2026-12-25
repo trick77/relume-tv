@@ -134,7 +134,7 @@ func TestForward_failedWriteDoesNotMarkControlled(t *testing.T) {
 }
 
 // The drain forwards asynchronously and keeps only the latest state per light;
-// OnCoalesce fires once per dropped frame (the drops/s the Backpressure card shows).
+// OnCoalesce fires once per dropped frame (the merged frames/s the UI shows).
 func TestSetLightV1_coalescesToLatestPerLight(t *testing.T) {
 	// Given: the first forward is held in flight so writes pile up behind it
 	gate := make(chan struct{})
@@ -167,7 +167,7 @@ func TestSetLightV1_coalescesToLatestPerLight(t *testing.T) {
 }
 
 // OnForwardErr fires once per failed REST write to the Pro — the cumulative error
-// count the Backpressure card shows (distinct from the healthy coalesce drops).
+// count the UI shows (distinct from the healthy coalesce drops).
 func TestSetLightV1_firesOnForwardErr(t *testing.T) {
 	// Given: a provider whose every write to the Pro fails (Pro unreachable)
 	p := newTestProvider(downClient{})

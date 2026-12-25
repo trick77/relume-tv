@@ -7,7 +7,52 @@
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
-  <div id="app"><p class="loading">Connecting to relume-tv…</p></div>
+  <div id="app">
+    <header class="top">
+      <a class="brand" href="https://github.com/trick77/relume-tv" target="_blank" rel="noopener noreferrer">relume-tv</a>
+      <span class="ver" id="ver"></span>
+    </header>
+
+    <p class="loading" id="loading">Connecting to relume-tv…</p>
+
+    <main id="wizard" hidden>
+      <p class="setup-intro" id="setup-intro"></p>
+      <ol class="setup" id="setup"></ol>
+    </main>
+
+    <main id="dash" hidden>
+      <section class="stage" id="stage" aria-label="Lights">
+        <div class="row glow" id="glow" aria-hidden="true"></div>
+        <div class="row lamps" id="lamps"></div>
+      </section>
+
+      <section class="status">
+        <h1 id="headline" aria-live="polite"></h1>
+        <p id="detail"></p>
+        <p class="hint" id="hint" hidden>Lights not reacting after relume-tv restarted? On the TV, switch the <b>Ambilight style</b> off and back to <b>Follow video</b>. Use the Ambilight menu, not Ambilight+Hue.</p>
+      </section>
+
+      <section class="path" aria-label="Signal path">
+        <div class="node"><div class="who">Philips TV</div><div class="what" id="path-tv"></div></div>
+        <div class="hop" id="hop-in"><div class="rate" id="rate-in"></div><div class="wire"></div></div>
+        <div class="node"><div class="who">relume-tv</div><div class="what" id="path-relume"></div></div>
+        <div class="hop" id="hop-out"><div class="rate" id="rate-out"></div><div class="wire"></div></div>
+        <div class="node"><div class="who">Hue Bridge Pro</div><div class="what" id="path-pro"></div></div>
+      </section>
+
+      <details class="log">
+        <summary>Live events</summary>
+        <div class="events" id="events"></div>
+      </details>
+
+      <dl class="facts">
+        <div><dt>Hue Bridge Pro</dt><dd id="fact-pro"></dd></div>
+        <div><dt>Bridge ID</dt><dd id="fact-bridge-id"></dd></div>
+        <div><dt>TV</dt><dd id="fact-tv"></dd></div>
+        <div><dt>Running for</dt><dd id="fact-uptime"></dd></div>
+      </dl>
+    </main>
+  </div>
   <script src="app.js"></script>
 </body>
 </html>

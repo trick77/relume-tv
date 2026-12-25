@@ -92,17 +92,16 @@ func (u *uiSource) ForwardErrors() int { return int(u.proStats.fwdErrs.Load()) }
 func (u *uiSource) LastForwardErr() time.Time { return u.proStats.LastForwardErr() }
 
 // SmoothingTauMs is the configured DTLS-path easing time constant in milliseconds
-// (0 = smoothing off) — surfaced so the Stream card's tooltip can explain the jitter
-// reduction without hardcoding it.
+// (0 = smoothing off).
 func (u *uiSource) SmoothingTauMs() int { return u.smoothTauMs }
 
 // Jitter returns the latest incoming vs smoothed-sent brightness jump and whether the
-// pair is fresh (false → UI longdash, i.e. not streaming to the Pro over DTLS).
+// pair is fresh (false → no figure in the UI, i.e. not streaming to the Pro over DTLS).
 func (u *uiSource) Jitter() (inBri, sentBri int, ok bool) { return u.jitterStats.Reduction() }
 
 // MedianWindow / MedianThreshold are the configured gated median spike-filter knobs
-// (window <= 1 = filter off) — surfaced so the Jitter-reduction card shows the spike
-// count and settings only when the filter is enabled.
+// (window <= 1 = filter off) — surfaced so the UI shows the spike count
+// only when the filter is enabled.
 func (u *uiSource) MedianWindow() int    { return u.medianWindow }
 func (u *uiSource) MedianThreshold() int { return u.medianThreshold }
 

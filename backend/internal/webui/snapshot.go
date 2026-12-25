@@ -62,7 +62,7 @@ type Snapshot struct {
 	// RestRecvRate is the rate (per second) of inbound REST control calls the TV sends
 	// relume-tv (per-light state PUTs + group-action PUTs). The REST-path counterpart to
 	// StreamFPS on the receive side; non-zero only when the TV drives over REST. Surfaced
-	// by the UI "Received" card.
+	// as the UI's inbound rate.
 	RestRecvRate int `json:"restRecvRate,omitempty"`
 	// CoalesceRate is the rate (per second) of frames the optimistic REST path
 	// dropped because the Hue Bridge Pro could not keep up. This is healthy backpressure
@@ -75,23 +75,22 @@ type Snapshot struct {
 	// mostly read 0 and hide that errors happened earlier.
 	ForwardErrors int `json:"forwardErrors"`
 	// LastForwardErr is the RFC3339 time of the most recent failed Pro write (empty
-	// if none). The UI keys the amber "N err" warning off its age, decaying it back
+	// if none). The UI keys the amber write-failure state off its age, decaying it back
 	// to the healthy state once writes have been succeeding again for a while — so a
 	// long-resolved fault does not leave a permanent warning.
 	LastForwardErr string `json:"lastForwardErr,omitempty"`
 	// SmoothingTauMs is the DTLS-path easing time constant in ms (a fixed config knob).
-	// The Stream card's jitter tooltip reads it so the explanation stays accurate. Always
-	// sent: 0 means easing off, which the UI must tell from a missing field.
+	// Always sent: 0 means easing off, which must be distinct from a missing field.
 	SmoothingTauMs int `json:"smoothingTauMs"`
 	// JitterInBri / JitterSentBri are the latest per-window max brightness jump (16-bit,
 	// 0–65535) on the incoming TV stream vs relume-tv's smoothed sent stream. The UI shows
 	// the reduction (1 − sent/in). Both 0 when not streaming to the Pro over DTLS, so the
-	// card renders a longdash rather than a stale figure.
+	// UI never shows a stale figure.
 	JitterInBri   int `json:"jitterInBri,omitempty"`
 	JitterSentBri int `json:"jitterSentBri,omitempty"`
 	// MedianWindow / MedianThreshold are the gated median spike-filter knobs (window <= 1
-	// means the filter is off). The Jitter-reduction card shows the spike figure and
-	// tooltip detail only when MedianWindow > 1. SpikesSuppressed is the latest per-window
+	// means the filter is off). The UI shows the spike figure only when MedianWindow > 1.
+	// SpikesSuppressed is the latest per-window
 	// count of crass spikes the filter dropped.
 	MedianWindow     int `json:"medianWindow,omitempty"`
 	MedianThreshold  int `json:"medianThreshold"` // always sent: 0 is a valid threshold
@@ -178,15 +177,14 @@ type StateSource interface {
 	// LastForwardErr is the time of the most recent failed Pro write (zero if none),
 	// so the UI can decay the error warning once writes are succeeding again.
 	LastForwardErr() time.Time
-	// SmoothingTauMs is the DTLS-path easing time constant (ms), for the Stream card's
-	// jitter tooltip.
+	// SmoothingTauMs is the DTLS-path easing time constant (ms).
 	SmoothingTauMs() int
 	// Jitter returns the latest incoming vs smoothed-sent brightness jump and whether
 	// the pair is fresh. ok is false when not streaming to the Pro over DTLS, so the UI
-	// shows a longdash instead of a stale reduction.
+	// omits the figure instead of showing a stale reduction.
 	Jitter() (inBri, sentBri int, ok bool)
 	// MedianWindow / MedianThreshold are the gated median spike-filter knobs (window <= 1
-	// = off); the Jitter-reduction card shows spike info only when the filter is enabled.
+	// = off); the UI shows spike info only when the filter is enabled.
 	// SpikesSuppressed is the latest per-window count of crass spikes the filter dropped.
 	MedianWindow() int
 	MedianThreshold() int
@@ -211,7 +209,7 @@ type StateSource interface {
 }
 
 // rfc3339 keeps milliseconds: the UI subtracts these from each other, and whole
-// seconds would shift an age by up to one, much of its 2.5 s "Live" window.
+// seconds would shift an age by up to one.
 func rfc3339(t time.Time) string {
 	if t.IsZero() {
 		return ""
@@ -285,9 +283,10 @@ func BuildSnapshot(src StateSource) Snapshot {
 	case mode == "entertainment" && dtlsUp && !fallback && s.ForwardPath == "dtls":
 		s.Health = "streaming-pro"
 	case mode == "entertainment" && (fallback || dtlsUp):
-		// B: the TV activated a stream but relume-tv does not drive the Pro over DTLS: it
-		// reverted to REST-follow, or the TV streams and the Pro's side is not up. A
-		// degraded state worth flagging distinctly.
+		// B: the TV activated a stream but relume-tv does not drive the Pro over DTLS: the
+		// TV never opened its DTLS connection and went back to per-light REST writes
+		// (fallback), or the TV streams and the Pro's side is not up. A degraded state
+		// worth flagging distinctly.
 		s.Health = "entertainment-fallback"
 	default:
 		// Driving the lights over per-light REST writes. Two non-degraded ways to

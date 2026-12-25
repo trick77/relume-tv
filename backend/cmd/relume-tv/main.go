@@ -395,7 +395,7 @@ func runServe(opts serveOptions) error {
 	proSendStats := newFrameStats()
 	// restRecvStats tracks the rate of inbound REST control calls the TV sends relume-tv
 	// (per-light state PUTs + group-action PUTs), the REST-path counterpart to frameStats'
-	// incoming DTLS rate. Surfaced as the UI "Received" card's REST reading; 0 unless the TV
+	// incoming DTLS rate. Surfaced as the UI's inbound REST rate; 0 unless the TV
 	// is driving over REST.
 	restRecvStats := newFrameStats()
 	proStats := newProStats()
@@ -486,13 +486,11 @@ func runServe(opts serveOptions) error {
 			advName: "relume-tv-" + bridgeID[len(bridgeID)-6:],
 			version: version.String(),
 			started: time.Now(),
-			// The configured DTLS easing time constant (ms), so the Stream card's
-			// tooltip reflects -entertainment-smooth-tau, not just the default. A
-			// negative flag value clamps to 0 (smoothing off), matching the streamer.
+			// The configured DTLS easing time constant (ms). A negative flag value
+			// clamps to 0 (smoothing off), matching the streamer.
 			smoothTauMs: int(max(0, opts.smoothTau) / time.Millisecond),
-			// The configured gated median filter knobs, so the Jitter-reduction card can
-			// show the spike count and window/threshold only when the filter is enabled
-			// (window <= 1 = off, hidden). Mirrors smoothTauMs.
+			// The configured gated median filter knobs, so the UI can show
+			// the spike count only when the filter is enabled (window <= 1 = off, hidden). Mirrors smoothTauMs.
 			medianWindow:    opts.medianWindow,
 			medianThreshold: opts.medianThreshold,
 		}
@@ -514,7 +512,7 @@ func runServe(opts serveOptions) error {
 	go clip.LogActivitySummary(ctx, sc.activityWindow)
 
 	// Count each inbound REST control call (per-light state PUT + group-action PUT) for the
-	// UI "Received" card's REST reading. Wired unconditionally — REST control drives the
+	// UI's inbound REST rate. Wired unconditionally — REST control drives the
 	// lights in plain REST mode and as the entertainment fallback alike.
 	clip.OnRESTControl = restRecvStats.Mark
 
