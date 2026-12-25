@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -128,6 +129,13 @@ type Config struct {
 	// so SetPro's copy-on-write reconnect never clobbers it. Access via
 	// LoadEntConfigID / SaveEntConfigID (mutex-guarded).
 	EntConfigID string `json:"entConfigId,omitempty"`
+	// EntGroupLights is the light subset the TV put in its entertainment group, sorted.
+	// The TV sends it only when the group changes, not on every stream, so without the
+	// file a restart would drive every colour light again. Empty = never declared.
+	// Stored as the v1 ids the TV sent, not as UUIDs: they are positional over the Pro's
+	// colour lights, but so are the channel ids the TV keeps streaming, and the two must
+	// match. Access via LoadEntGroupLights / SaveEntGroupLights (mutex-guarded).
+	EntGroupLights []uint16 `json:"entGroupLights,omitempty"`
 
 	mu   sync.Mutex `json:"-"`
 	path string     `json:"-"`
@@ -201,6 +209,12 @@ func Load(path string) (*Config, error) {
 		if u == nil {
 			delete(c.APIUsers, name)
 		}
+	}
+	// The v1 ids count over the lights of the Pro they were declared against. Without
+	// one the next pairing may be a different Pro, where they name other lights. Without
+	// a TV the next one paired may drive other lights, whose writes would be dropped.
+	if c.Pro == nil || len(c.APIUsers) == 0 {
+		c.EntGroupLights = nil
 	}
 	c.path = path
 	// The file already existed: this is a committed install. Persist runtime updates.
@@ -380,6 +394,29 @@ func (c *Config) SaveEntConfigID(id string) error {
 		return nil
 	}
 	c.EntConfigID = id
+	return c.save()
+}
+
+// LoadEntGroupLights returns the persisted entertainment-group light subset (v1 ids),
+// nil when the TV has not declared one.
+func (c *Config) LoadEntGroupLights() []uint16 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.EntGroupLights)
+}
+
+// SaveEntGroupLights persists the entertainment-group light subset. The order the TV
+// lists the lights in carries no meaning, so the same set again is a no-op write.
+func (c *Config) SaveEntGroupLights(v1ids []uint16) error {
+	ids := slices.Clone(v1ids)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if slices.Equal(c.EntGroupLights, ids) {
+		return nil
+	}
+	c.EntGroupLights = ids
 	return c.save()
 }
 

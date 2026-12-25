@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -230,6 +231,93 @@ func TestSetPro_DoesNotClobberEntConfigID(t *testing.T) {
 	// Then: the ent config id survives (it is top-level, not inside BridgePro)
 	if got := c.LoadEntConfigID(); got != "cfg-uuid" {
 		t.Fatalf("LoadEntConfigID = %q, want cfg-uuid (clobbered by SetPro)", got)
+	}
+}
+
+func TestEntGroupLights_persistOnceCommittedAndWriteOnlyOnChange(t *testing.T) {
+	// Given: a subset declared during setup, before anything may reach the disk
+	path := filepath.Join(t.TempDir(), "relume-tv.json")
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := c.SetPro(&BridgePro{Host: "10.0.0.5", AppKey: "k"}); err != nil {
+		t.Fatalf("SetPro: %v", err)
+	}
+	if err := c.AddAPIUser(&APIUser{Username: "tv", DeviceType: "TV#x"}); err != nil {
+		t.Fatalf("AddAPIUser: %v", err)
+	}
+	if err := c.SaveEntGroupLights([]uint16{4, 3}); err != nil {
+		t.Fatalf("SaveEntGroupLights: %v", err)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatalf("config written before Commit (stat err = %v)", statErr)
+	}
+	if err := c.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	// Then: a restart reads it back
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if got := reloaded.LoadEntGroupLights(); !slices.Equal(got, []uint16{3, 4}) {
+		t.Fatalf("LoadEntGroupLights = %v, want [3 4]", got)
+	}
+
+	// And: the same set again leaves the file alone, a changed one writes it
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloaded.SaveEntGroupLights([]uint16{4, 3, 4}); err != nil {
+		t.Fatalf("SaveEntGroupLights: %v", err)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatal("an unchanged subset was written again")
+	}
+	if err := reloaded.SaveEntGroupLights([]uint16{5}); err != nil {
+		t.Fatalf("SaveEntGroupLights: %v", err)
+	}
+	if again, err := Load(path); err != nil || !slices.Equal(again.LoadEntGroupLights(), []uint16{5}) {
+		t.Fatalf("changed subset not on disk (err = %v)", err)
+	}
+}
+
+// The v1 ids count over one Pro's lights: a file whose Pro was removed must not
+// apply them to whichever Pro is paired next.
+func TestLoad_dropsGroupLightsWithoutAPro(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "relume-tv.json")
+	body := `{"identity":{"serial":"0123456789ab"},"apiUsers":{"tv":{"username":"tv","deviceType":"TV#x"}},"entGroupLights":[3,4]}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := c.LoadEntGroupLights(); len(got) != 0 {
+		t.Fatalf("LoadEntGroupLights = %v, want none", got)
+	}
+}
+
+// The subset belongs to the TV that declared it: with the TV removed from the file,
+// the next one paired must not have its writes to other lights dropped. A null user
+// is no TV either.
+func TestLoad_dropsGroupLightsWithoutATV(t *testing.T) {
+	for _, users := range []string{`{}`, `{"ghost":null}`} {
+		path := filepath.Join(t.TempDir(), "relume-tv.json")
+		body := `{"identity":{"serial":"0123456789ab"},"bridgePro":{"host":"10.0.0.5","appKey":"k"},"apiUsers":` + users + `,"entGroupLights":[3,4]}`
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got := c.LoadEntGroupLights(); len(got) != 0 {
+			t.Errorf("apiUsers %s: LoadEntGroupLights = %v, want none", users, got)
+		}
 	}
 }
 

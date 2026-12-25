@@ -571,6 +571,9 @@ func runServe(opts serveOptions) error {
 		// its Ambilight zone (POST/PUT /groups), restrict the Pro config to that
 		// subset so lights in other rooms are never driven. Also filters the REST fallback.
 		clip.OnGroupMembers = streamer.SetRequestedMembers
+		// The subset declared before the last restart: the TV does not repeat it when it
+		// merely re-activates the stream.
+		streamer.SetRequestedMembers(cfg.LoadEntGroupLights())
 		// Persist/reuse relume-tv's own entertainment_configuration across restarts
 		// instead of re-finding it each stream (Phase D).
 		streamer.SetConfigStore(cfg.LoadEntConfigID, func(id string) {
