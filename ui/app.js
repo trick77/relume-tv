@@ -82,9 +82,11 @@ function jitterDisplay(s) {
 // jitterTip builds the Jitter-reduction card tooltip: the EMA easing explanation, plus
 // the gated median spike filter's window/threshold when it is enabled (window > 1).
 function jitterTip(s) {
-  let t = `How much relume-tv's ${s.smoothingTauMs || 40} ms easing shrinks the biggest brightness jump on the DTLS stream to the Hue Bridge Pro vs the TV input. Higher is smoother; 0% when not streaming or nothing jumped.`;
+  // 0 is a real setting (easing off), so no "|| default" on either knob.
+  const easing = s.smoothingTauMs > 0 ? `${s.smoothingTauMs} ms easing` : "smoothing (easing is off)";
+  let t = `How much relume-tv's ${easing} shrinks the biggest brightness jump on the DTLS stream to the Hue Bridge Pro vs the TV input. Higher is smoother; 0% when not streaming or nothing jumped.`;
   if (s.medianWindow > 1) {
-    t += ` Median spike filter on (window ${s.medianWindow}, threshold ${s.medianThreshold || 8000}): drops crass flicker spikes above the threshold with no trailing latency.`;
+    t += ` Median spike filter on (window ${s.medianWindow}, threshold ${s.medianThreshold ?? 0}): drops crass flicker spikes above the threshold with no trailing latency.`;
   }
   return t;
 }
@@ -540,7 +542,20 @@ async function boot() {
     tickUptime();
     tickLiveness();
   }, 1000);
+  connectEvents();
+}
+
+// How long to wait before opening a new event stream after the browser gave one up.
+const EVENTS_RETRY_MS = 3000;
+
+function connectEvents() {
   const es = new EventSource("/api/events");
+  es.onopen = () => {
+    // Every connection replays the server's event tail: start from an empty list,
+    // or each reconnect would show the tail once more.
+    logLines = [];
+    renderLog();
+  };
   es.onmessage = (msg) => {
     // Guard the parse: one malformed frame must not throw out of the handler and
     // wedge the live stream — skip it and keep going.
@@ -554,13 +569,20 @@ async function boot() {
     else if (f.kind === "event") pushLog(f.event);
   };
   es.onerror = () => {
-    // EventSource reconnects on its own; refetch the current state so a snapshot
-    // dropped or missed during the outage cannot leave the dashboard stuck on stale
-    // data. The fetch is a cached read and harmlessly fails while still disconnected.
+    // EventSource reconnects on its own after a network error; refetch the current
+    // state so a snapshot dropped or missed during the outage cannot leave the
+    // dashboard stuck on stale data. The fetch is a cached read and harmlessly fails
+    // while still disconnected.
     fetch("/api/state")
       .then((r) => r.json())
       .then(render)
       .catch(() => {});
+    // It does NOT reconnect after an HTTP error status (a proxy's 502 while the
+    // container restarts): the stream is then closed for good, so open a new one.
+    if (es.readyState === EventSource.CLOSED) {
+      es.close();
+      setTimeout(connectEvents, EVENTS_RETRY_MS);
+    }
   };
 }
 boot();
