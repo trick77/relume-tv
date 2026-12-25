@@ -91,9 +91,10 @@ type setupStatus struct {
 	log      *slog.Logger
 }
 
-// newSetupStatus builds the machine. A config loaded from an existing file is already
-// committed (a prior setup finished), so the machine starts at stepDone and the UI
-// shows the dashboard, never the wizard.
+// newSetupStatus builds the machine. A config loaded from an existing file with a Pro
+// and a TV paired is a finished setup, so the machine starts at stepDone and the UI
+// shows the dashboard, never the wizard. A file that lacks one of them (removed by hand
+// to pair again) goes through the wizard, from the first step that is still open.
 func newSetupStatus(cfg *config.Config, active func() bool, commit func() error, log *slog.Logger) *setupStatus {
 	s := &setupStatus{
 		step:        stepPairPro,
@@ -103,12 +104,17 @@ func newSetupStatus(cfg *config.Config, active func() bool, commit func() error,
 		commit:      commit,
 		log:         log,
 	}
-	if cfg.Committed() {
+	if cfg.Committed() && cfg.GetPro() != nil && len(cfg.PairedDeviceTypes()) > 0 {
 		s.step = stepDone
 		s.committed = true
+		return s
 	}
+	s.recompute() // not shared yet, so no lock
 	return s
 }
+
+// InProgress reports whether the wizard still has a step open.
+func (s *setupStatus) InProgress() bool { return s.CurrentStep() < stepDone }
 
 // setOnChange registers the SSE push callback. Separate from the constructor because
 // the hub/source wiring is only available later in serve startup (and absent headless).

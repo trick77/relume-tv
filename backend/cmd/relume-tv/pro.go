@@ -151,6 +151,9 @@ type proWatcher struct {
 	// the setup state machine can drive steps 3 and 5. Called whether or not the value
 	// changed (the machine re-evaluates its level-read steps each tick).
 	onReachable func(reachable bool)
+	// setupInProgress, if set, reports whether the wizard is still running. Not the same
+	// as an uncommitted config: a file that lacks the Pro or the TV reruns the wizard.
+	setupInProgress func() bool
 
 	// lastDiscover throttles mDNS re-discovery so the fast setup tick doesn't browse the
 	// network every few seconds. The reachability tick still health-checks the stored host
@@ -174,13 +177,26 @@ const (
 	discoverThrottleSteady = 60 * time.Second
 )
 
+// driveSetup makes the watcher feed the setup machine, at the fast setup cadence.
+func (w *proWatcher) driveSetup(setup *setupStatus) {
+	w.interval = setupWatcherInterval
+	w.onReachable = setup.setReachable
+	w.setupInProgress = setup.InProgress
+}
+
+// inSetup reports whether the setup is unfinished: a wizard step is open, or the
+// config is not on disk yet.
+func (w *proWatcher) inSetup() bool {
+	return !w.cfg.Committed() || (w.setupInProgress != nil && w.setupInProgress())
+}
+
 // discoverThrottle returns the current re-discovery spacing (faster while the setup is
 // still in progress).
 func (w *proWatcher) discoverThrottle() time.Duration {
-	if w.cfg.Committed() {
-		return discoverThrottleSteady
+	if w.inSetup() {
+		return discoverThrottleSetup
 	}
-	return discoverThrottleSetup
+	return discoverThrottleSteady
 }
 
 // newProWatcher constructs a proWatcher with the production seams wired in.
@@ -233,7 +249,7 @@ func (w *proWatcher) run(ctx context.Context) {
 // default (interval==0) is 60s too.
 func (w *proWatcher) checkInterval() time.Duration {
 	const steady = 60 * time.Second
-	if w.interval <= 0 || w.cfg.Committed() {
+	if w.interval <= 0 || !w.inSetup() {
 		return steady
 	}
 	return w.interval
@@ -343,9 +359,9 @@ func (w *proWatcher) reportReachable(reachable bool) {
 // the setup is still in progress: there the Pro is intentionally powered off as a wizard
 // step, so a loud "turn it back on" would mislead the user into breaking the flow.
 func (w *proWatcher) retryLog(msg string, args ...any) {
-	if w.cfg.Committed() {
-		w.log.Warn(msg, args...)
+	if w.inSetup() {
+		w.log.Debug(msg, args...)
 		return
 	}
-	w.log.Debug(msg, args...)
+	w.log.Warn(msg, args...)
 }

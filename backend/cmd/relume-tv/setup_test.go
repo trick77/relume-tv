@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/trick77/relume-tv/internal/config"
 )
@@ -41,15 +42,111 @@ func pairTV(t *testing.T, cfg *config.Config) {
 	}
 }
 
-func TestSetup_CommittedConfigStartsDone(t *testing.T) {
-	cfg, _ := config.Load(filepath.Join(t.TempDir(), "relume-tv.json"))
+// A finished install shows the dashboard at once, with an idle TV and before the Pro
+// was checked. A file that lacks the Pro or the TV runs the wizard to its end: at
+// stepDone it would show every step ticked while pairing waits for the link button.
+func TestSetup_CommittedConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pro, tv bool
+		start   int
+		finish  func(st *setupStatus, cfg *config.Config)
+	}{
+		{name: "complete", pro: true, tv: true, start: stepDone},
+		{name: "Pro removed", tv: true, start: stepPairPro, finish: func(st *setupStatus, cfg *config.Config) {
+			pairPro(t, cfg)
+			st.recomputeNow()
+			st.setReachable(true)
+		}},
+		{name: "TV removed", pro: true, start: stepProPowerOff, finish: func(st *setupStatus, cfg *config.Config) {
+			st.setReachable(true)
+			st.setReachable(false)
+			pairTV(t, cfg)
+			st.recomputeNow()
+			st.setReachable(true)
+		}},
+		{name: "both removed", start: stepPairPro, finish: func(st *setupStatus, cfg *config.Config) {
+			pairPro(t, cfg)
+			pairTV(t, cfg)
+			st.setReachable(true)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Given: a config file on disk
+			path := filepath.Join(t.TempDir(), "relume-tv.json")
+			stored, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.pro {
+				pairPro(t, stored)
+			}
+			if tc.tv {
+				pairTV(t, stored)
+			}
+			if err := stored.Commit(); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+			cfg, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// When
+			active := false
+			st := newSetupStatus(cfg, func() bool { return active }, cfg.Commit, discardLogger())
+
+			// Then
+			ui := &uiSource{cfg: cfg, setup: st}
+			if got := st.CurrentStep(); got != tc.start {
+				t.Fatalf("start step = %d, want %d", got, tc.start)
+			}
+			if ui.SetupComplete() != (tc.start == stepDone) {
+				t.Fatalf("SetupComplete = %v at step %d", ui.SetupComplete(), tc.start)
+			}
+			if tc.finish == nil {
+				return
+			}
+			tc.finish(st, cfg)
+			if got := st.CurrentStep(); got != stepAssignBulbs {
+				t.Fatalf("step after pairing again = %d, want %d", got, stepAssignBulbs)
+			}
+			active = true
+			st.recomputeNow()
+			if !ui.SetupComplete() || !st.committed {
+				t.Fatalf("SetupComplete = %v, committed = %v after the last step", ui.SetupComplete(), st.committed)
+			}
+			again, err := config.Load(path)
+			if err != nil || again.GetPro() == nil || len(again.PairedDeviceTypes()) == 0 {
+				t.Fatalf("pairings not on disk after the wizard (err = %v)", err)
+			}
+		})
+	}
+}
+
+// With the wizard rerun on a config that is already on disk, the watcher must still
+// use the setup cadence, or a power cycle takes a minute to be noticed.
+func TestProWatcher_setupCadenceOnACommittedConfig(t *testing.T) {
+	cfg, err := config.Load(filepath.Join(t.TempDir(), "relume-tv.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairPro(t, cfg)
 	if err := cfg.Commit(); err != nil {
 		t.Fatalf("Commit: %v", err)
 	}
-	st := newSetupStatus(cfg, func() bool { return false }, func() error { return nil },
-		slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if got := st.CurrentStep(); got != stepDone {
-		t.Fatalf("step for a committed config = %d, want stepDone", got)
+	active := true
+	st := newSetupStatus(cfg, func() bool { return active }, cfg.Commit, discardLogger())
+	w := &proWatcher{cfg: cfg}
+	w.driveSetup(st)
+	if got := w.checkInterval(); got != setupWatcherInterval {
+		t.Fatalf("interval during the wizard = %v, want %v", got, setupWatcherInterval)
+	}
+
+	pairTV(t, cfg)
+	st.setReachable(true)
+	if got := w.checkInterval(); got != time.Minute {
+		t.Fatalf("interval after the wizard = %v, want 1m", got)
 	}
 }
 
